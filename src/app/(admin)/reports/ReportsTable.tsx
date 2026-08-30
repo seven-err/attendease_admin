@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { Badge } from "@/components/ui/Badge";
@@ -22,11 +22,7 @@ import { NO_TIME_IN_FILTER, NO_TIME_OUT_FILTER } from "@/lib/attendance";
 import { ExportSessionModal } from "@/components/reports/ExportSessionModal";
 import { useListParams } from "@/lib/hooks/useListParams";
 import type { PageSize } from "@/lib/pagination";
-import {
-  buildAttendanceExportFilename,
-  exportAttendanceReportRows,
-  exportAttendanceSummaryRows,
-} from "@/lib/export-attendance";
+import { downloadXlsx } from "@/lib/export-attendance";
 import { assessRecordPenalty, formatPeso, sumFinalizedPenalties } from "@/lib/penalties";
 import { exportReports } from "./actions";
 import { Download, Search } from "lucide-react";
@@ -106,34 +102,19 @@ export function ReportsTable({
     mode,
     summaryColumns,
   }: ExportSessionSelection): Promise<boolean> {
-    const result = await exportReports(query, sessionIds);
+    const sessionTitles = Object.fromEntries(
+      sessionOptions.map((s) => [s.id, s.title])
+    );
+    const result = await exportReports(
+      query,
+      sessionIds,
+      sessionTitles,
+      mode,
+      summaryColumns
+    );
     if (!result.success) return false;
 
-    const dateLabel =
-      query.fromDate === query.toDate
-        ? query.fromDate
-        : `${query.fromDate}_to_${query.toDate}`;
-    const filename = buildAttendanceExportFilename({
-      sessionTitle:
-        sessionIds.length === 1
-          ? (sessionOptions.find((s) => s.id === sessionIds[0])?.title ??
-            "attendance-report")
-          : "attendance-report",
-      date: dateLabel,
-      statusFilter: query.status,
-      exportMode: mode,
-    });
-
-    if (mode === "summary") {
-      exportAttendanceSummaryRows(result.records, filename, {
-        // Total Sessions only applies when rolling up multiple sessions
-        // (typically sub-sessions under a main session).
-        includeTotalSessions: sessionIds.length > 1,
-        summaryColumns,
-      });
-    } else {
-      exportAttendanceReportRows(result.records, filename);
-    }
+    downloadXlsx(result.filename, result.file);
     return true;
   }
 
@@ -144,7 +125,7 @@ export function ReportsTable({
           <h2 className="text-2xl font-bold">Reports & Analytics</h2>
           <p className="text-sm text-text-secondary">
             Attendance insights and exportable records
-            {isPending && " · Updating..."}
+            {isPending && " Â· Updating..."}
           </p>
         </div>
         {canExport && (
@@ -155,7 +136,7 @@ export function ReportsTable({
             className="flex items-center gap-2 rounded bg-maroon px-4 py-2 text-sm font-bold text-white disabled:opacity-60"
           >
             <Download className="size-4" />
-            Export CSV
+            Export XLSX
           </button>
         )}
       </div>
@@ -360,17 +341,24 @@ export function ReportsTable({
                   const penalty = assessRecordPenalty(record);
                   return (
                   <tr key={record.id} className="border-b border-border">
-                    <td className="px-4 py-4 font-bold">{record.student_name}</td>
+                    <td className="px-4 py-4 font-bold">
+                      {record.student_name}
+                      {record.person_kind === "staff" && (
+                        <Badge variant="dept" className="ml-2 align-middle">
+                          Employee
+                        </Badge>
+                      )}
+                    </td>
                     <td className="px-4 py-4">
                       {record.department ? (
                         <Badge dept={record.department}>
                           {record.department}
                         </Badge>
                       ) : (
-                        "—"
+                        "â€”"
                       )}
                     </td>
-                    <td className="px-4 py-4">{record.year_level ?? "—"}</td>
+                    <td className="px-4 py-4">{record.year_level ?? "â€”"}</td>
                     <td className="px-4 py-4 text-text-secondary">
                       {formatDate(record.date)}
                     </td>
@@ -384,7 +372,7 @@ export function ReportsTable({
                       {formatTimeOutDisplay(record.time_in, record.time_out)}
                     </td>
                     <td className="px-4 py-4 text-text-secondary">
-                      {record.scan_by ?? "—"}
+                      {record.scan_by ?? "â€”"}
                     </td>
                     <td className="px-4 py-4">
                       <Badge

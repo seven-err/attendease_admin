@@ -1,28 +1,18 @@
-import {
+﻿import {
   AttendanceReportRow,
   PenaltySessionContext,
   SessionAttendanceRow,
 } from "@/lib/attendeaseTypes";
 import { hasNoTimeIn, hasNoTimeOut } from "@/lib/attendance";
+import { YEAR_LEVELS } from "@/lib/constants";
 import { formatDateTime } from "@/lib/format";
 import {
   assessRecordPenalty,
   exportPenaltyCell,
-  penaltyContextFromSession,
   sumFinalizedPenalties,
 } from "@/lib/penalties";
 
-function escapeCsvCell(value: string | number | null | undefined): string {
-  return `"${String(value ?? "").replace(/"/g, '""')}"`;
-}
-
-function buildCsv(headers: string[], rows: (string | number | null | undefined)[][]): string {
-  return [headers, ...rows]
-    .map((row) => row.map(escapeCsvCell).join(","))
-    .join("\n");
-}
-
-/** Format stored UTC timestamps as Philippine wall-clock for CSV export. */
+/** Format stored UTC timestamps as Philippine wall-clock for exports. */
 function exportPhDateTime(iso: string | null | undefined): string {
   if (!iso) return "";
   return formatDateTime(iso);
@@ -73,15 +63,15 @@ export type AttendanceExportFilenameInput = {
   mainSessionName?: string | null;
   sessionTitle: string;
   date: string;
-  /** Selected attendance status filter; "all" or omitted → status(All). */
+  /** Selected attendance status filter; "all" or omitted â†’ status(All). */
   statusFilter?: string | null;
-  /** detailed | summary — included in filename when provided. */
+  /** detailed | summary â€” included in filename when provided. */
   exportMode?: AttendanceExportMode | null;
 };
 
 /**
- * Example: ASEAN & NOVELTY Practice(9th Day Practice)-2026-08-13-status(Present).csv
- * Summary: ASEAN Practice-2026-08-13-summary-status(All).csv
+ * Example: ASEAN & NOVELTY Practice(9th Day Practice)-2026-08-13-status(Present).xlsx
+ * Summary: ASEAN Practice-2026-08-13-summary-status(All).xlsx
  */
 export function buildAttendanceExportFilename(
   input: AttendanceExportFilenameInput
@@ -110,9 +100,25 @@ export function buildAttendanceExportFilename(
     : `${sessionName}-${datePart}`;
 
   const withMode = modePart ? `${base}-${modePart}` : base;
-  return `${withMode}-${statusPart}.csv`;
+  return `${withMode}-${statusPart}.xlsx`;
 }
 
+export function downloadXlsx(filename: string, base64: string): void {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Keep legacy CSV downloads for import templates and QR token exports. */
 export function downloadCsv(filename: string, csv: string): void {
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
@@ -139,10 +145,33 @@ const REPORT_HEADERS = [
 
 const PENALTY_TOTAL_LABEL = "Total Penalties (PHP)";
 
-export function buildAttendanceReportCsv(records: AttendanceReportRow[]): string {
-  const rows = records.map((record) => {
+/** Rank year levels 1st→5th; blank/unknown values sort last. */
+function yearLevelRank(yearLevel: string | null | undefined): number {
+  if (!yearLevel) return YEAR_LEVELS.length;
+  const index = (YEAR_LEVELS as readonly string[]).indexOf(yearLevel.trim());
+  return index === -1 ? YEAR_LEVELS.length : index;
+}
+
+/** Exports are grouped by year level (1st→4th), then by student number. */
+function compareByYearLevel(
+  a: { year_level: string | null; student_number: string },
+  b: { year_level: string | null; student_number: string }
+): number {
+  const byYear = yearLevelRank(a.year_level) - yearLevelRank(b.year_level);
+  if (byYear !== 0) return byYear;
+  return a.student_number.localeCompare(b.student_number);
+}
+
+/** Detailed sheet: header + one row per record + penalty total row. */
+export function buildDetailedSheetRows(
+  records: AttendanceReportRow[]
+): (string | number)[][] {
+  const rows: (string | number)[][] = [[...REPORT_HEADERS]];
+  const ordered = [...records].sort(compareByYearLevel);
+
+  for (const record of ordered) {
     const penalty = assessRecordPenalty(record);
-    return [
+    rows.push([
       record.student_number,
       record.student_name,
       record.department ?? "",
@@ -154,10 +183,12 @@ export function buildAttendanceReportCsv(records: AttendanceReportRow[]): string
       record.scan_by ?? "",
       record.attendance_status,
       exportPenaltyCell(penalty),
-    ];
-  });
+    ]);
+  }
 
-  const total = sumFinalizedPenalties(records.map((record) => assessRecordPenalty(record)));
+  const total = sumFinalizedPenalties(
+    records.map((record) => assessRecordPenalty(record))
+  );
   if (records.length > 0) {
     rows.push([
       "",
@@ -174,7 +205,7 @@ export function buildAttendanceReportCsv(records: AttendanceReportRow[]): string
     ]);
   }
 
-  return buildCsv([...REPORT_HEADERS], rows);
+  return rows;
 }
 
 export type AttendanceSummaryExportRow = {
@@ -301,9 +332,7 @@ export function buildAttendanceSummaryRows(
     }
   }
 
-  return [...byStudent.values()].sort((a, b) =>
-    a.student_number.localeCompare(b.student_number)
-  );
+  return [...byStudent.values()].sort(compareByYearLevel);
 }
 
 function recordMatchesSummaryColumn(
@@ -331,10 +360,11 @@ function summaryCountCell(value: number): string | number {
   return value > 0 ? value : "";
 }
 
-export function buildAttendanceSummaryCsv(
+/** Summary sheet rows: header + per-person counts + grand total row. */
+export function buildSummarySheetRows(
   records: AttendanceReportRow[],
   options?: AttendanceSummaryCsvOptions
-): string {
+): (string | number)[][] {
   const includeTotalSessions =
     options?.includeTotalSessions ?? shouldIncludeTotalSessions(records);
   const summaryColumns = normalizeSummaryStatusColumns(options?.summaryColumns);
@@ -342,14 +372,16 @@ export function buildAttendanceSummaryCsv(
     summaryColumns.some((column) => recordMatchesSummaryColumn(record, column))
   );
 
-  const headers = [
-    "Student #",
-    "Name",
-    "Department",
-    "Year Level",
-    ...summaryColumns.map((column) => SUMMARY_COLUMN_META[column].header),
-    "Total Penalty (PHP)",
-    ...(includeTotalSessions ? ["Total Sessions"] : []),
+  const rows: (string | number)[][] = [
+    [
+      "Student #",
+      "Name",
+      "Department",
+      "Year Level",
+      ...summaryColumns.map((column) => SUMMARY_COLUMN_META[column].header),
+      "Total Penalty (PHP)",
+      ...(includeTotalSessions ? ["Total Sessions"] : []),
+    ],
   ];
 
   const summaryRows = buildAttendanceSummaryRows(matchedRecords).filter((row) =>
@@ -357,17 +389,19 @@ export function buildAttendanceSummaryCsv(
       (column) => SUMMARY_COLUMN_META[column].value(row) > 0
     )
   );
-  const rows = summaryRows.map((row) => [
-    row.student_number,
-    row.student_name,
-    row.department ?? "",
-    row.year_level ?? "",
-    ...summaryColumns.map((column) =>
-      summaryCountCell(SUMMARY_COLUMN_META[column].value(row))
-    ),
-    row.totalPenaltyPhp > 0 ? row.totalPenaltyPhp.toFixed(2) : "",
-    ...(includeTotalSessions ? [row.totalSessions] : []),
-  ]);
+  for (const row of summaryRows) {
+    rows.push([
+      row.student_number,
+      row.student_name,
+      row.department ?? "",
+      row.year_level ?? "",
+      ...summaryColumns.map((column) =>
+        summaryCountCell(SUMMARY_COLUMN_META[column].value(row))
+      ),
+      row.totalPenaltyPhp > 0 ? row.totalPenaltyPhp.toFixed(2) : "",
+      ...(includeTotalSessions ? [row.totalSessions] : []),
+    ]);
+  }
 
   const includedStudents = new Set(
     summaryRows.map((row) => row.student_number)
@@ -389,15 +423,7 @@ export function buildAttendanceSummaryCsv(
     ]);
   }
 
-  return buildCsv(headers, rows);
-}
-
-export function exportAttendanceSummaryRows(
-  records: AttendanceReportRow[],
-  filename = "attendance-report-summary.csv",
-  options?: AttendanceSummaryCsvOptions
-): void {
-  downloadCsv(filename, buildAttendanceSummaryCsv(records, options));
+  return rows;
 }
 
 const ROSTER_HEADERS = [
@@ -412,46 +438,55 @@ const ROSTER_HEADERS = [
   "Penalty (PHP)",
 ] as const;
 
-export function exportAttendanceReportRows(
-  records: AttendanceReportRow[],
-  filename = "attendance-report-detailed.csv"
-): void {
-  downloadCsv(filename, buildAttendanceReportCsv(records));
-}
+/** Single-session detail sheet (no Date/Session columns). */
+export function buildSessionRosterSheetRows(
+  rows: SessionAttendanceRow[],
+  sessionPenalties?: PenaltySessionContext | null
+): (string | number)[][] {
+  const reportRows = sessionRowsToReportRows(
+    rows,
+    "",
+    "",
+    sessionPenalties ?? null
+  ).sort(compareByYearLevel);
+  const sheetRows: (string | number)[][] = [[...ROSTER_HEADERS]];
 
-function resolveSessionExportMeta(
-  sessionTitle: string,
-  filenameOrMeta?:
-    | string
-    | {
-        mainSessionName?: string | null;
-        date?: string;
-        statusFilter?: string | null;
-        filename?: string;
-        exportMode?: AttendanceExportMode;
-      },
-  defaultMode: AttendanceExportMode = "detailed"
-): { filename: string; exportMode: AttendanceExportMode } {
-  if (typeof filenameOrMeta === "string") {
-    return { filename: filenameOrMeta, exportMode: defaultMode };
+  for (const row of reportRows) {
+    const penalty = assessRecordPenalty(row);
+    sheetRows.push([
+      row.student_number,
+      row.student_name,
+      row.department ?? "",
+      row.year_level ?? "",
+      exportTimeInCell(row.time_in, row.time_out),
+      exportTimeOutCell(row.time_in, row.time_out),
+      row.scan_by ?? "",
+      row.attendance_status,
+      exportPenaltyCell(penalty),
+    ]);
   }
 
-  const exportMode = filenameOrMeta?.exportMode ?? defaultMode;
-  return {
-    exportMode,
-    filename:
-      filenameOrMeta?.filename ??
-      buildAttendanceExportFilename({
-        mainSessionName: filenameOrMeta?.mainSessionName,
-        sessionTitle,
-        date: filenameOrMeta?.date ?? "",
-        statusFilter: filenameOrMeta?.statusFilter,
-        exportMode,
-      }),
-  };
+  const total = sumFinalizedPenalties(
+    reportRows.map((row) => assessRecordPenalty(row))
+  );
+  if (reportRows.length > 0) {
+    sheetRows.push([
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      PENALTY_TOTAL_LABEL,
+      total.toFixed(2),
+    ]);
+  }
+
+  return sheetRows;
 }
 
-function sessionRowsToReportRows(
+export function sessionRowsToReportRows(
   rows: SessionAttendanceRow[],
   sessionTitle: string,
   date = "",
@@ -473,89 +508,4 @@ function sessionRowsToReportRows(
     person_kind: row.person_kind ?? "student",
     session_penalties: sessionPenalties ?? undefined,
   }));
-}
-
-export function exportSessionRosterRows(
-  rows: SessionAttendanceRow[],
-  sessionTitle: string,
-  filenameOrMeta?:
-    | string
-    | {
-        mainSessionName?: string | null;
-        date?: string;
-        statusFilter?: string | null;
-        filename?: string;
-        exportMode?: AttendanceExportMode;
-        summaryColumns?: SummaryStatusColumn[];
-        sessionPenalties?: PenaltySessionContext | null;
-      }
-): void {
-  const { filename, exportMode } = resolveSessionExportMeta(
-    sessionTitle,
-    filenameOrMeta
-  );
-
-  const sessionPenalties =
-    typeof filenameOrMeta === "string"
-      ? null
-      : filenameOrMeta?.sessionPenalties
-        ? penaltyContextFromSession(filenameOrMeta.sessionPenalties)
-        : null;
-
-  if (exportMode === "summary") {
-    const date =
-      typeof filenameOrMeta === "string" ? "" : (filenameOrMeta?.date ?? "");
-    const summaryColumns =
-      typeof filenameOrMeta === "string"
-        ? undefined
-        : filenameOrMeta?.summaryColumns;
-    downloadCsv(
-      filename,
-      buildAttendanceSummaryCsv(
-        sessionRowsToReportRows(rows, sessionTitle, date, sessionPenalties),
-        { includeTotalSessions: false, summaryColumns }
-      )
-    );
-    return;
-  }
-
-  const reportRows = sessionRowsToReportRows(
-    rows,
-    sessionTitle,
-    typeof filenameOrMeta === "string" ? "" : (filenameOrMeta?.date ?? ""),
-    sessionPenalties
-  );
-  const csvRows = reportRows.map((row) => {
-    const penalty = assessRecordPenalty(row);
-    return [
-      row.student_number,
-      row.student_name,
-      row.department ?? "",
-      row.year_level ?? "",
-      exportTimeInCell(row.time_in, row.time_out),
-      exportTimeOutCell(row.time_in, row.time_out),
-      row.scan_by ?? "",
-      row.attendance_status,
-      exportPenaltyCell(penalty),
-    ];
-  });
-
-  const total = sumFinalizedPenalties(
-    reportRows.map((row) => assessRecordPenalty(row))
-  );
-  if (csvRows.length > 0) {
-    csvRows.push([
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      PENALTY_TOTAL_LABEL,
-      total.toFixed(2),
-    ]);
-  }
-
-  downloadCsv(filename, buildCsv([...ROSTER_HEADERS], csvRows));
 }

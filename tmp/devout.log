@@ -1,0 +1,9 @@
+▲ Next.js 16.2.10 (Turbopack)
+- Local:         http://localhost:3001
+- Network:       http://192.168.56.1:3001
+- Environments: .env.local
+✓ Ready in 1127ms
+
+ GET /login 200 in 1337ms (next.js: 583ms, proxy.ts: 284ms, application-code: 471ms)
+ GET /api/debug-export?sessionId=95004e2b-7df0-4869-82a5-daf5335805dc 200 in 4.4s (next.js: 404ms, proxy.ts: 908ms, application-code: 3.1s)
+[?25h

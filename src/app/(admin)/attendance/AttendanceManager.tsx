@@ -14,7 +14,7 @@ import {
 import type { SessionAttendanceRow, SessionWithStats } from "@/lib/attendeaseTypes";
 import { ATTENDANCE_STATUSES, type AttendanceStatus } from "@/lib/attendeaseTypes";
 import { summarizeAttendanceStatuses } from "@/lib/attendance";
-import { downloadCsv } from "@/lib/export-attendance";
+import { downloadXlsx } from "@/lib/export-attendance";
 import {
   assessRecordPenalty,
   formatPenaltyRatesSummary,
@@ -41,7 +41,7 @@ import {
 } from "@/components/reports/ExportModeModal";
 import { fetchSessionAttendance } from "@/app/(admin)/sessions/actions";
 import {
-  exportSessionAttendanceCsv,
+  exportSessionAttendanceFile,
   updateAttendanceLog,
   voidAttendanceLog,
 } from "./actions";
@@ -234,7 +234,7 @@ export function AttendanceManager({
   }: ExportModeSelection): Promise<boolean> {
     if (!selectedId) return false;
     setError(null);
-    const result = await exportSessionAttendanceCsv(
+    const result = await exportSessionAttendanceFile(
       selectedId,
       statusFilter,
       mode,
@@ -244,11 +244,11 @@ export function AttendanceManager({
       setError(result.error);
       return false;
     }
-    downloadCsv(result.filename, result.csv);
+    downloadXlsx(result.filename, result.file);
     setSuccess(
       mode === "summary"
-        ? "Attendance summary CSV exported."
-        : "Attendance CSV exported."
+        ? "Attendance summary XLSX exported."
+        : "Attendance XLSX exported."
     );
     return true;
   }
@@ -286,7 +286,7 @@ export function AttendanceManager({
                 disabled={isPending || !selectedId}
               >
                 <Download className="size-4" />
-                Export CSV
+                Export XLSX
               </Button>
             ) : null
           }
@@ -464,7 +464,7 @@ export function AttendanceManager({
                               colSpan={canEdit || canVoid ? 7 : 6}
                               className="px-4 py-8 text-center text-text-secondary"
                             >
-                              No students match filters.
+                              No records match filters.
                             </td>
                           </tr>
                         ) : (
@@ -485,6 +485,14 @@ export function AttendanceManager({
                               >
                                 <td className="px-4 py-3 font-bold">
                                   {row.student_name}
+                                  {row.person_kind === "staff" && (
+                                    <Badge
+                                      variant="dept"
+                                      className="ml-2 align-middle"
+                                    >
+                                      Employee
+                                    </Badge>
+                                  )}
                                 </td>
                                 <td className="px-4 py-3 text-text-secondary">
                                   {formatTimeInDisplay(row.time_in, row.time_out)}

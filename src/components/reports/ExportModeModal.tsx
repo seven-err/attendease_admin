@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
@@ -115,7 +115,7 @@ export function ExportModeModal({
         {exporting && (
           <div className="flex items-center gap-3 rounded border border-maroon/20 bg-maroon-light px-3 py-3 text-sm text-maroon">
             <Loader2 className="size-5 shrink-0 animate-spin" />
-            <span className="font-bold">Preparing your CSV download...</span>
+            <span className="font-bold">Preparing your XLSX download...</span>
           </div>
         )}
 

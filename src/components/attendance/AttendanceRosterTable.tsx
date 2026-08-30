@@ -16,7 +16,7 @@ type AttendanceRosterTableProps = {
 
 export function AttendanceRosterTable({
   rows,
-  emptyMessage = "No students found for this session.",
+  emptyMessage = "No records found for this session.",
   sessionPenalties = null,
 }: AttendanceRosterTableProps) {
   return (
@@ -55,7 +55,14 @@ export function AttendanceRosterTable({
 
               return (
               <tr key={row.id} className="border-b border-border">
-                <td className="px-4 py-3 font-bold">{row.student_name}</td>
+                <td className="px-4 py-3 font-bold">
+                  {row.student_name}
+                  {row.person_kind === "staff" && (
+                    <Badge variant="dept" className="ml-2 align-middle">
+                      Employee
+                    </Badge>
+                  )}
+                </td>
                 <td className="px-4 py-3">{row.year_level ?? "—"}</td>
                 <td className="px-4 py-3 text-text-secondary">
                   {formatTimeInDisplay(row.time_in, row.time_out)}

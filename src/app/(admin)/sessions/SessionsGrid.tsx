@@ -20,7 +20,7 @@ import {
 import { DEPARTMENTS } from "@/lib/constants";
 import { SessionCheckerOption } from "@/lib/data/checkers";
 import { organizeSessions } from "@/lib/data/session-organization";
-import { downloadCsv } from "@/lib/export-attendance";
+import { downloadXlsx } from "@/lib/export-attendance";
 import {
   FALLBACK_POLL_MS,
   useAttendanceRealtime,
@@ -32,7 +32,7 @@ import {
   formatTimeRange,
   sessionStatusVariant,
 } from "@/lib/format";
-import { exportMainSessionAttendanceCsv } from "@/app/(admin)/attendance/actions";
+import { exportMainSessionAttendanceFile } from "@/app/(admin)/attendance/actions";
 import { formatPenaltyRatesSummary } from "@/lib/penalties";
 import {
   archiveMainSession,
@@ -632,7 +632,7 @@ export function SessionsGrid({
   }: ExportModeSelection): Promise<boolean> {
     if (!exportMain) return false;
     setError(null);
-    const result = await exportMainSessionAttendanceCsv(
+    const result = await exportMainSessionAttendanceFile(
       exportMain.id,
       mode,
       summaryColumns
@@ -641,7 +641,7 @@ export function SessionsGrid({
       setError(result.error);
       return false;
     }
-    downloadCsv(result.filename, result.csv);
+    downloadXlsx(result.filename, result.file);
     setSuccess(
       mode === "summary"
         ? `Summary exported for ${exportMain.name}.`

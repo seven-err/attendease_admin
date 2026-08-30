@@ -100,7 +100,9 @@ export async function getRecentActivity(
 
   const { data: logs, error } = await supabase
     .from("attendance_logs")
-    .select("scanned_at, time_out_at, updated_at, students(full_name), attendance_sessions(title)")
+    .select(
+      "scanned_at, time_out_at, updated_at, students!attendance_logs_student_id_fkey(full_name), person:people!person_id(full_name), session:attendance_sessions!attendance_logs_session_id_fkey(title)"
+    )
     .order("updated_at", { ascending: false })
     .limit(limit);
 
@@ -111,16 +113,18 @@ export async function getRecentActivity(
       const student = Array.isArray(log.students)
         ? log.students[0]
         : log.students;
-      const session = Array.isArray(log.attendance_sessions)
-        ? log.attendance_sessions[0]
-        : log.attendance_sessions;
+      // Employee scans have no students row; resolve through people.
+      const person = Array.isArray(log.person) ? log.person[0] : log.person;
+      const session = Array.isArray(log.session) ? log.session[0] : log.session;
       const scannedAt =
         log.scanned_at ?? log.time_out_at ?? log.updated_at ?? null;
       if (!scannedAt) return null;
 
       return {
         student_name:
-          (student as { full_name: string } | null)?.full_name ?? "Unknown",
+          (student as { full_name: string } | null)?.full_name ??
+          (person as { full_name: string } | null)?.full_name ??
+          "Unknown",
         session_title:
           (session as { title: string } | null)?.title ?? "Unknown",
         scanned_at: scannedAt,

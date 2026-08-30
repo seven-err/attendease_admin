@@ -1,4 +1,4 @@
-"use server";
+﻿"use server";
 
 import { revalidatePath } from "next/cache";
 import { writeAuditLog } from "@/lib/admin/audit";
@@ -9,14 +9,22 @@ import { getSessions } from "@/lib/data/sessions";
 import { matchesAttendanceStatusFilter } from "@/lib/attendance";
 import {
   buildAttendanceExportFilename,
-  buildAttendanceReportCsv,
-  buildAttendanceSummaryCsv,
+  buildDetailedSheetRows,
+  buildSessionRosterSheetRows,
+  buildSummarySheetRows,
   normalizeSummaryStatusColumns,
+  sessionRowsToReportRows,
   type AttendanceExportMode,
   type SummaryStatusColumn,
 } from "@/lib/export-attendance";
+import { buildXlsxBase64 } from "@/lib/export-xlsx";
 import { penaltyContextFromSession } from "@/lib/penalties";
-import type { AttendanceReportRow, SessionWithStats } from "@/lib/attendeaseTypes";
+import type {
+  AttendanceReportRow,
+  PenaltySessionContext,
+  SessionAttendanceRow,
+  SessionWithStats,
+} from "@/lib/attendeaseTypes";
 import { ATTENDANCE_STATUSES, type AttendanceStatus } from "@/lib/attendeaseTypes";
 import { createClient } from "@/lib/supabase/server";
 
@@ -25,7 +33,7 @@ export type AttendanceActionResult =
   | { success: false; error: string };
 
 export type AttendanceExportResult =
-  | { success: true; csv: string; filename: string }
+  | { success: true; file: string; filename: string }
   | { success: false; error: string };
 
 export async function listRecentSessions(
@@ -197,7 +205,7 @@ export async function voidAttendanceLog(
   return { success: true };
 }
 
-export async function exportSessionAttendanceCsv(
+export async function exportSessionAttendanceFile(
   sessionId: string,
   statusFilter: string = "all",
   exportMode: AttendanceExportMode = "detailed",
@@ -301,15 +309,15 @@ export async function exportSessionAttendanceCsv(
 
   const csv =
     mode === "summary"
-      ? buildAttendanceSummaryCsv(reportRows, {
+      ? buildSummarySheetRows(reportRows, {
           includeTotalSessions: false,
           summaryColumns: columns,
         })
-      : buildAttendanceReportCsv(reportRows);
+      : buildDetailedSheetRows(reportRows);
 
   return {
     success: true,
-    csv,
+    file: buildXlsxBase64([{ name: "Attendance", rows: csv }]),
     filename: buildAttendanceExportFilename({
       mainSessionName,
       sessionTitle: session.title,
@@ -320,7 +328,7 @@ export async function exportSessionAttendanceCsv(
   };
 }
 
-export async function exportMainSessionAttendanceCsv(
+export async function exportMainSessionAttendanceFile(
   mainSessionId: string,
   exportMode: AttendanceExportMode = "detailed",
   summaryColumns?: SummaryStatusColumn[]
@@ -443,17 +451,17 @@ export async function exportMainSessionAttendanceCsv(
   });
 
   const includeTotalSessions = subSessions.length > 1;
-  const csv =
+  const sheetRows =
     mode === "summary"
-      ? buildAttendanceSummaryCsv(reportRows, {
+      ? buildSummarySheetRows(reportRows, {
           includeTotalSessions,
           summaryColumns: columns,
         })
-      : buildAttendanceReportCsv(reportRows);
+      : buildDetailedSheetRows(reportRows);
 
   return {
     success: true,
-    csv,
+    file: buildXlsxBase64([{ name: "Attendance", rows: sheetRows }]),
     filename: buildAttendanceExportFilename({
       mainSessionName: main.name,
       sessionTitle: "all-sub-sessions",
@@ -461,5 +469,98 @@ export async function exportMainSessionAttendanceCsv(
       statusFilter: "all",
       exportMode: mode,
     }),
+  };
+}
+
+export type SessionRosterExportInput = {
+  rows: SessionAttendanceRow[];
+  sessionTitle: string;
+  mainSessionName?: string | null;
+  date?: string;
+  statusFilter?: string | null;
+  exportMode?: AttendanceExportMode;
+  summaryColumns?: SummaryStatusColumn[];
+  sessionPenalties?: PenaltySessionContext | null;
+};
+
+/**
+ * XLSX export for a session roster already loaded in the client
+ * (session details panel). Detailed mode uses the compact roster layout;
+ * summary mode aggregates per person.
+ */
+export async function exportSessionRosterWorkbook(
+  input: SessionRosterExportInput
+): Promise<AttendanceExportResult> {
+  const profile = await getPortalProfile();
+  if (!profile || !can(profile, "attendance.export")) {
+    return {
+      success: false,
+      error: "You don't have permission to export attendance.",
+    };
+  }
+
+  const rows = Array.isArray(input?.rows) ? input.rows : [];
+  if (rows.length === 0) {
+    return { success: false, error: "No records to export." };
+  }
+
+  const mode: AttendanceExportMode =
+    input.exportMode === "summary" ? "summary" : "detailed";
+  const columns = normalizeSummaryStatusColumns(input.summaryColumns);
+  const sessionTitle = input.sessionTitle?.trim() || "session";
+
+  const sessionPenalties = input.sessionPenalties
+    ? penaltyContextFromSession(input.sessionPenalties)
+    : null;
+
+  let filename: string;
+  let sheetName: string;
+  let sheetRows: (string | number)[][];
+
+  if (mode === "summary") {
+    const reportRows = sessionRowsToReportRows(
+      rows,
+      sessionTitle,
+      input.date ?? "",
+      sessionPenalties
+    );
+    filename = buildAttendanceExportFilename({
+      mainSessionName: input.mainSessionName,
+      sessionTitle,
+      date: input.date ?? "",
+      statusFilter: input.statusFilter,
+      exportMode: "summary",
+    });
+    sheetName = "Summary";
+    sheetRows = buildSummarySheetRows(reportRows, {
+      includeTotalSessions: false,
+      summaryColumns: columns,
+    });
+  } else {
+    filename = buildAttendanceExportFilename({
+      mainSessionName: input.mainSessionName,
+      sessionTitle,
+      date: input.date ?? "",
+      statusFilter: input.statusFilter,
+      exportMode: "detailed",
+    });
+    sheetName = "Attendance";
+    sheetRows = buildSessionRosterSheetRows(rows, sessionPenalties);
+  }
+
+  await writeAuditLog(profile, {
+    action: "attendance.export",
+    targetType: "attendance_session_roster",
+    metadata: {
+      count: rows.length,
+      exportMode: mode,
+      summaryColumns: mode === "summary" ? columns : undefined,
+    },
+  });
+
+  return {
+    success: true,
+    file: buildXlsxBase64([{ name: sheetName, rows: sheetRows }]),
+    filename,
   };
 }

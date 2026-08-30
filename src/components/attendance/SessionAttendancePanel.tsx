@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import { AttendanceRosterTable } from "@/components/attendance/AttendanceRosterTable";
@@ -17,8 +17,9 @@ import {
   usePollingFallback,
 } from "@/lib/hooks/useAttendanceRealtime";
 import { fetchSessionAttendance } from "@/app/(admin)/sessions/actions";
+import { exportSessionRosterWorkbook } from "@/app/(admin)/attendance/actions";
 import { summarizeAttendanceStatuses } from "@/lib/attendance";
-import { exportSessionRosterRows } from "@/lib/export-attendance";
+import { downloadXlsx } from "@/lib/export-attendance";
 import {
   assessRecordPenalty,
   formatPenaltyRatesSummary,
@@ -124,8 +125,13 @@ export function SessionAttendancePanel({
     );
   }
 
-  function handleExport({ mode, summaryColumns }: ExportModeSelection) {
-    exportSessionRosterRows(filteredRows, sessionTitle, {
+  async function handleExport({
+    mode,
+    summaryColumns,
+  }: ExportModeSelection): Promise<boolean> {
+    const result = await exportSessionRosterWorkbook({
+      rows: filteredRows,
+      sessionTitle,
       mainSessionName,
       date: sessionDate,
       statusFilter,
@@ -133,6 +139,12 @@ export function SessionAttendancePanel({
       summaryColumns,
       sessionPenalties: normalizedPenalties,
     });
+    if (!result.success) {
+      setError(result.error);
+      return false;
+    }
+    downloadXlsx(result.filename, result.file);
+    return true;
   }
 
   return (
@@ -156,7 +168,7 @@ export function SessionAttendancePanel({
           className="flex w-full shrink-0 items-center justify-center gap-2 rounded border border-maroon px-4 py-2 text-sm font-bold text-maroon disabled:opacity-60 sm:w-auto"
         >
           <Download className="size-4" />
-          Export CSV
+          Export XLSX
         </button>
       </div>
 
@@ -227,7 +239,7 @@ export function SessionAttendancePanel({
       <p className="text-xs text-text-muted">
         Present means timed in on time (with or without time out). Time Out
         without Time In is No Time In, not Absent. Showing{" "}
-        {filteredRows.length} of {rows.length} students.
+        {filteredRows.length} of {rows.length} records.
       </p>
 
       <AttendanceRosterTable

@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { useEffect, useMemo, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
@@ -149,7 +149,7 @@ export function ExportSessionModal({
         {exporting && (
           <div className="flex items-center gap-3 rounded border border-maroon/20 bg-maroon-light px-3 py-3 text-sm text-maroon">
             <Loader2 className="size-5 shrink-0 animate-spin" />
-            <span className="font-bold">Preparing your CSV download...</span>
+            <span className="font-bold">Preparing your XLSX download...</span>
           </div>
         )}
 
@@ -245,8 +245,8 @@ export function ExportSessionModal({
                     </span>
                     <span className="text-xs text-text-secondary">
                       {formatDate(session.date)}
-                      {session.department ? ` · ${session.department}` : ""}
-                      {" · "}
+                      {session.department ? ` Â· ${session.department}` : ""}
+                      {" Â· "}
                       {count} record{count !== 1 ? "s" : ""}
                     </span>
                   </span>
