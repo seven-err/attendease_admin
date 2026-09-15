@@ -16,6 +16,7 @@ type CheckerDbRow = {
   status: CheckerRow["status"];
   department?: string | null;
   checker_scope?: string | null;
+  checker_audience?: string | null;
 };
 
 type CheckerProfileDbRow = {
@@ -36,6 +37,17 @@ function mapCheckerScope(
   if (scope === "ssg") return "ssg";
   if (scope === "employee") return "employee";
   return "department";
+}
+
+export function mapCheckerAudience(
+  audience: string | null | undefined,
+  scope: string | null | undefined
+): CheckerRow["checker_audience"] {
+  if (audience === "student") return "student";
+  if (audience === "staff" || audience === "employee") return "staff";
+  if (audience === "both") return "both";
+  if (scope === "employee") return "staff";
+  return "both";
 }
 
 function mapProfileRole(
@@ -64,12 +76,14 @@ function mapCheckerRow(
   canRestorePreviousPin = false,
   profiles: CheckerProfileRow[] = []
 ): CheckerRow {
+  const scope = mapCheckerScope(row.checker_scope);
   return {
     id: row.id,
     full_name: row.full_name,
     email: row.email,
     department: row.department ?? null,
-    checker_scope: mapCheckerScope(row.checker_scope),
+    checker_scope: scope,
+    checker_audience: mapCheckerAudience(row.checker_audience, scope),
     status: row.status,
     canRestorePreviousPin,
     profiles,
@@ -144,7 +158,7 @@ async function restorablePinAccountIds(
 }
 
 const CHECKER_SELECT =
-  "id, full_name, email, role, status, department, checker_scope";
+  "id, full_name, email, role, status, department, checker_scope, checker_audience";
 
 export type CheckersQueryParams = {
   page: number;
@@ -168,12 +182,12 @@ export async function getCheckersPaginated(
     .order("full_name", { ascending: true });
 
   if (department === "ssg") {
-    query = query.eq("checker_scope", "ssg");
+    query = query.or("checker_scope.eq.ssg,checker_scope.eq.employee,department.is.null");
   } else if (department === "employee" || department === EMPLOYEE_LABEL) {
-    query = query.eq("checker_scope", "employee");
+    query = query.or("checker_scope.eq.employee,checker_audience.eq.staff");
   } else if (department !== "all") {
-    // Department filter is exact — campus-wide SSG/Employee checkers use their own filters.
-    query = query.eq("department", department).eq("checker_scope", "department");
+    // Department filter is exact — campus-wide checkers match their own filter.
+    query = query.eq("department", department);
   }
 
   if (search) {
@@ -186,7 +200,8 @@ export async function getCheckersPaginated(
 
   if (
     error?.message?.includes("department") ||
-    error?.message?.includes("checker_scope")
+    error?.message?.includes("checker_scope") ||
+    error?.message?.includes("checker_audience")
   ) {
     let fallback = supabase
       .from("users")
@@ -206,6 +221,7 @@ export async function getCheckersPaginated(
       ...row,
       department: null,
       checker_scope: "department",
+      checker_audience: "both",
     }));
     error = fallbackResult.error;
     count = fallbackResult.count;
@@ -248,7 +264,8 @@ export async function getCheckers(): Promise<CheckerRow[]> {
 
   if (
     error?.message?.includes("department") ||
-    error?.message?.includes("checker_scope")
+    error?.message?.includes("checker_scope") ||
+    error?.message?.includes("checker_audience")
   ) {
     const fallback = await supabase
       .from("users")
@@ -263,7 +280,7 @@ export async function getCheckers(): Promise<CheckerRow[]> {
     ]);
     return fallbackRows.map((row) =>
       mapCheckerRow(
-        { ...row, department: null, checker_scope: "department" },
+        { ...row, department: null, checker_scope: "department", checker_audience: "both" },
         restorable.has(row.id),
         profilesMap.get(row.id) ?? []
       )

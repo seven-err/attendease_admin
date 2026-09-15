@@ -91,20 +91,53 @@ function parseCheckerForm(formData: FormData): {
   const full_name = String(formData.get("full_name") ?? "").trim();
   const email = String(formData.get("email") ?? "").trim().toLowerCase();
   const departmentRaw = String(formData.get("department") ?? "").trim();
+  const audienceRaw = String(
+    formData.get("checker_audience") ?? formData.get("audience") ?? ""
+  )
+    .trim()
+    .toLowerCase();
 
   if (!full_name) return null;
   if (!email) return null;
-  if (!departmentRaw || !isCheckerDepartment(departmentRaw)) return null;
 
-  const isSsg = departmentRaw === SSG_LABEL;
-  const isEmployee = departmentRaw === EMPLOYEE_LABEL;
+  // Determine audience: 'student' | 'staff' | 'both'
+  let checker_audience: "student" | "staff" | "both" = "both";
+  if (audienceRaw === "student") {
+    checker_audience = "student";
+  } else if (audienceRaw === "staff" || audienceRaw === "employee") {
+    checker_audience = "staff";
+  } else if (audienceRaw === "both") {
+    checker_audience = "both";
+  } else if (departmentRaw === EMPLOYEE_LABEL) {
+    checker_audience = "staff";
+  }
+
+  // Determine department & checker_scope
+  // "all", empty, or legacy SSG/Employee represent All Departments (campus-wide)
+  const isAll =
+    !departmentRaw ||
+    departmentRaw === "all" ||
+    departmentRaw === "ALL" ||
+    departmentRaw === SSG_LABEL ||
+    departmentRaw === EMPLOYEE_LABEL;
+
+  let department: string | null = null;
+  let checker_scope: "department" | "ssg" | "employee" = "department";
+
+  if (isAll) {
+    department = null;
+    checker_scope = checker_audience === "staff" ? "employee" : "ssg";
+  } else {
+    department = departmentRaw;
+    checker_scope = "department";
+  }
 
   return {
     full_name,
     email,
-    checker_scope: isSsg ? "ssg" : isEmployee ? "employee" : "department",
-    department: isSsg || isEmployee ? null : departmentRaw,
-    checker_audience: isEmployee ? "staff" : "both",
+    checker_scope,
+    department,
+    checker_audience,
   };
 }
 
@@ -350,7 +383,11 @@ export async function createChecker(
     targetType: "user",
     targetId: userId,
     department: parsed.department,
-    metadata: { email: parsed.email, checker_scope: parsed.checker_scope },
+    metadata: {
+      email: parsed.email,
+      checker_scope: parsed.checker_scope,
+      checker_audience: parsed.checker_audience,
+    },
   });
 
   revalidatePath("/checkers");
@@ -461,9 +498,13 @@ export async function updateChecker(
     targetType: "user",
     targetId: checkerId,
     department: parsed.department,
-    metadata: emailChanged
-      ? { emailChanged: true, previousEmail: existing.email, email: parsed.email }
-      : undefined,
+    metadata: {
+      checker_scope: parsed.checker_scope,
+      checker_audience: parsed.checker_audience,
+      ...(emailChanged
+        ? { emailChanged: true, previousEmail: existing.email, email: parsed.email }
+        : {}),
+    },
   });
 
   revalidatePath("/checkers");

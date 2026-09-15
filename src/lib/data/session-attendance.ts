@@ -519,7 +519,14 @@ async function isStaffAudienceSession(
     for (const user of users ?? []) {
       const scope = (user.checker_scope ?? "") as string;
       const audience = (user.checker_audience ?? "") as string;
-      if (scope === "employee" || audience === "staff") return true;
+      if (
+        scope === "employee" ||
+        audience === "staff" ||
+        audience === "employee" ||
+        audience === "both"
+      ) {
+        return true;
+      }
     }
   }
 
@@ -572,7 +579,12 @@ async function getStaffAudienceSessionIds(
     for (const user of users ?? []) {
       const scope = (user.checker_scope ?? "") as string;
       const audience = (user.checker_audience ?? "") as string;
-      if (scope === "employee" || audience === "staff") {
+      if (
+        scope === "employee" ||
+        audience === "staff" ||
+        audience === "employee" ||
+        audience === "both"
+      ) {
         usersWithStaffAudience.add(user.id as string);
       }
     }

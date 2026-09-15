@@ -31,6 +31,7 @@ export type AppUserProfile = {
   status: "active" | "inactive" | "archived";
   department?: string | null;
   checker_scope?: "department" | "ssg" | "employee" | null;
+  checker_audience?: "student" | "staff" | "both" | null;
 };
 
 export type StudentRecord = {
@@ -154,6 +155,7 @@ export type CheckerRow = {
   email: string;
   department: string | null;
   checker_scope: "department" | "ssg" | "employee";
+  checker_audience: "student" | "staff" | "both";
   status: "active" | "inactive" | "archived";
   /** True when a previous hashed PIN can still be restored (undo window). */
   canRestorePreviousPin?: boolean;

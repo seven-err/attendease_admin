@@ -2,11 +2,7 @@
 
 import { Badge } from "@/components/ui/Badge";
 import { CheckerProfileRow, CheckerRow } from "@/lib/attendeaseTypes";
-import {
-  CHECKER_DEPARTMENTS,
-  EMPLOYEE_LABEL,
-  SSG_LABEL,
-} from "@/lib/constants";
+import { DEPARTMENTS } from "@/lib/constants";
 import { displayUserStatus } from "@/lib/format";
 import { Hash, Undo2 } from "lucide-react";
 
@@ -29,10 +25,25 @@ type CheckerFormProps = {
 };
 
 function checkerDepartmentValue(checker?: CheckerRow | null): string {
-  if (!checker) return "";
-  if (checker.checker_scope === "ssg") return SSG_LABEL;
-  if (checker.checker_scope === "employee") return EMPLOYEE_LABEL;
-  return checker.department ?? "";
+  if (!checker) return "all";
+  if (checker.department) return checker.department;
+  return "all";
+}
+
+function checkerAudienceValue(
+  checker?: CheckerRow | null
+): "student" | "staff" | "both" {
+  if (!checker) return "both";
+  if (checker.checker_audience === "student") return "student";
+  if (
+    checker.checker_audience === "staff" ||
+    (checker.checker_audience as string) === "employee"
+  ) {
+    return "staff";
+  }
+  if (checker.checker_audience === "both") return "both";
+  if (checker.checker_scope === "employee") return "staff";
+  return "both";
 }
 
 function profileRoleLabel(role: CheckerProfileRow["profile_role"]): string {
@@ -148,19 +159,17 @@ export function CheckerForm({
   onResetProfilePin,
   onRestoreProfilePin,
 }: CheckerFormProps) {
-  const scopeOptions = lockedDepartment
+  const deptOptions = lockedDepartment
     ? [lockedDepartment]
     : allowedDepartments?.length
       ? [...allowedDepartments]
-      : [...CHECKER_DEPARTMENTS];
+      : [...DEPARTMENTS];
 
   const defaults = {
     full_name: checker?.full_name ?? "",
     email: checker?.email ?? "",
-    department:
-      lockedDepartment ||
-      checkerDepartmentValue(checker) ||
-      (scopeOptions.length === 1 ? scopeOptions[0] : ""),
+    department: lockedDepartment || checkerDepartmentValue(checker),
+    audience: checkerAudienceValue(checker),
   };
 
   const emailEditable = !readOnly && (!checker || canEditEmail);
@@ -209,34 +218,56 @@ export function CheckerForm({
         </div>
       </div>
 
-      <div>
-        <label className="mb-1 block text-sm font-bold">Scope</label>
-        <select
-          name="department"
-          defaultValue={defaults.department}
-          required={!readOnly}
-          disabled={fieldsLocked}
-          className={`${inputClass}${fieldsLocked ? " bg-header-bg text-text-secondary" : ""}`}
-        >
-          {!lockedDepartment && !readOnly && (
-            <option value="">Select scope</option>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div>
+          <label className="mb-1 block text-sm font-bold">Department Scope</label>
+          <select
+            name="department"
+            defaultValue={defaults.department}
+            required={!readOnly}
+            disabled={fieldsLocked}
+            className={`${inputClass}${fieldsLocked ? " bg-header-bg text-text-secondary" : ""}`}
+          >
+            {!lockedDepartment && (
+              <option value="all">All Departments (Campus-wide)</option>
+            )}
+            {deptOptions.map((dept) => (
+              <option key={dept} value={dept}>
+                {dept}
+              </option>
+            ))}
+          </select>
+          {lockedDepartment && !readOnly && (
+            <input type="hidden" name="department" value={lockedDepartment} />
           )}
-          {scopeOptions.map((dept) => (
-            <option key={dept} value={dept}>
-              {dept}
-            </option>
-          ))}
-        </select>
-        {lockedDepartment && !readOnly && (
-          <input type="hidden" name="department" value={lockedDepartment} />
-        )}
-        {!readOnly && (
-          <p className="mt-1 text-xs text-text-muted">
-            {lockedDepartment
-              ? `Checkers for this account are limited to ${lockedDepartment}.`
-              : "SSG covers all student departments. Employee covers CRMC staff attendance."}
-          </p>
-        )}
+          {!readOnly && (
+            <p className="mt-1 text-xs text-text-muted">
+              {lockedDepartment
+                ? `Checkers for this account are limited to ${lockedDepartment}.`
+                : "Select All Departments or restrict this checker to a specific department."}
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label className="mb-1 block text-sm font-bold">Audience</label>
+          <select
+            name="checker_audience"
+            defaultValue={defaults.audience}
+            required={!readOnly}
+            disabled={readOnly}
+            className={`${inputClass}${readOnly ? " bg-header-bg text-text-secondary" : ""}`}
+          >
+            <option value="both">Both (Student & Employee)</option>
+            <option value="student">Student</option>
+            <option value="staff">Employee</option>
+          </select>
+          {!readOnly && (
+            <p className="mt-1 text-xs text-text-muted">
+              Specify if this checker records attendance for students, employees, or both.
+            </p>
+          )}
+        </div>
       </div>
 
       {checker && (

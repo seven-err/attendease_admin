@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/Badge";
 import { Modal } from "@/components/ui/Modal";
 import { Pagination } from "@/components/ui/Pagination";
 import { CheckerProfileRow, CheckerRow } from "@/lib/attendeaseTypes";
-import { DEPARTMENTS, EMPLOYEE_LABEL, SSG_LABEL } from "@/lib/constants";
+import { DEPARTMENTS } from "@/lib/constants";
 import { useListParams } from "@/lib/hooks/useListParams";
 import type { PageSize } from "@/lib/pagination";
 import { displayUserStatus } from "@/lib/format";
@@ -610,18 +610,15 @@ export function CheckersTable({
             onChange={(e) => handleDepartmentChange(e.target.value)}
             disabled={Boolean(scopedDepartment)}
           >
-            {!scopedDepartment && <option value="all">All departments</option>}
+            {!scopedDepartment && <option value="all">All checkers</option>}
+            {!scopedDepartment && (
+              <option value="ssg">All Departments (Campus-wide)</option>
+            )}
             {deptOptions.map((dept) => (
               <option key={dept} value={dept}>
                 {dept}
               </option>
             ))}
-            {!scopedDepartment && (
-              <>
-                <option value="ssg">{SSG_LABEL}</option>
-                <option value="employee">{EMPLOYEE_LABEL}</option>
-              </>
-            )}
           </select>
         </div>
 
@@ -632,6 +629,7 @@ export function CheckersTable({
                 <th className="px-4 py-3 font-bold">Name</th>
                 <th className="px-4 py-3 font-bold">Email</th>
                 <th className="px-4 py-3 font-bold">Department</th>
+                <th className="px-4 py-3 font-bold">Audience</th>
                 <th className="px-4 py-3 font-bold">Profiles</th>
                 <th className="px-4 py-3 font-bold">Status</th>
                 <th className="px-4 py-3 text-right font-bold">Actions</th>
@@ -642,7 +640,7 @@ export function CheckersTable({
               {checkers.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={7}
                     className="px-4 py-8 text-center text-text-secondary"
                   >
                     {search || department !== "all"
@@ -658,17 +656,32 @@ export function CheckersTable({
                       {checker.email}
                     </td>
                     <td className="px-4 py-4">
-                      {checker.checker_scope === "ssg" ? (
-                        <Badge>{SSG_LABEL}</Badge>
-                      ) : checker.checker_scope === "employee" ? (
-                        <Badge>{EMPLOYEE_LABEL}</Badge>
-                      ) : checker.department ? (
+                      {checker.department ? (
                         <Badge dept={checker.department}>
                           {checker.department}
                         </Badge>
                       ) : (
-                        "—"
+                        <Badge className="border border-purple-300 bg-purple-50 text-purple-700">
+                          All Departments
+                        </Badge>
                       )}
+                    </td>
+                    <td className="px-4 py-4">
+                      <Badge
+                        className={
+                          checker.checker_audience === "student"
+                            ? "border border-blue-600 bg-blue-50 text-blue-700"
+                            : checker.checker_audience === "staff"
+                              ? "border border-amber-600 bg-amber-50 text-amber-700"
+                              : "border border-emerald-600 bg-emerald-50 text-emerald-700"
+                        }
+                      >
+                        {checker.checker_audience === "student"
+                          ? "Student"
+                          : checker.checker_audience === "staff"
+                            ? "Employee"
+                            : "Both"}
+                      </Badge>
                     </td>
                     <td className="px-4 py-4 text-text-secondary">
                       {profileSummary(checker)}
