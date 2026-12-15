@@ -1,8 +1,9 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { SummaryStatusPicker } from "@/components/reports/SummaryStatusPicker";
+import { DEPARTMENTS } from "@/lib/constants";
 import {
   type AttendanceExportMode,
   type SummaryStatusColumn,
@@ -12,6 +13,7 @@ import { Download, Loader2 } from "lucide-react";
 export type ExportModeSelection = {
   mode: AttendanceExportMode;
   summaryColumns: SummaryStatusColumn[];
+  department?: string;
 };
 
 type ExportModeModalProps = {
@@ -26,6 +28,9 @@ type ExportModeModalProps = {
   title?: string;
   description?: string;
   summaryDescription?: string;
+  scopedDepartment?: string | null;
+  initialDepartment?: string;
+  departments?: readonly string[];
 };
 
 export function ExportModeModal({
@@ -37,11 +42,17 @@ export function ExportModeModal({
   title = "Export Attendance",
   description = "Choose detailed roster rows or a per-student status summary.",
   summaryDescription = "One row per student with the status counts you select. Only students who have those statuses are included.",
+  scopedDepartment = null,
+  initialDepartment = "all",
+  departments = DEPARTMENTS,
 }: ExportModeModalProps) {
   const [exportMode, setExportMode] =
     useState<AttendanceExportMode>("detailed");
   const [summaryColumns, setSummaryColumns] = useState<SummaryStatusColumn[]>(
     []
+  );
+  const [department, setDepartment] = useState<string>(
+    scopedDepartment ?? (initialDepartment || "all")
   );
   const [exporting, setExporting] = useState(false);
 
@@ -49,9 +60,10 @@ export function ExportModeModal({
     if (open) {
       setExportMode("detailed");
       setSummaryColumns([]);
+      setDepartment(scopedDepartment ?? (initialDepartment || "all"));
       setExporting(false);
     }
-  }, [open]);
+  }, [open, scopedDepartment, initialDepartment]);
 
   const summaryReady =
     exportMode !== "summary" || summaryColumns.length > 0;
@@ -60,7 +72,11 @@ export function ExportModeModal({
     if (!summaryReady || exporting || disabled) return;
     setExporting(true);
     try {
-      const result = await onExport({ mode: exportMode, summaryColumns });
+      const result = await onExport({
+        mode: exportMode,
+        summaryColumns,
+        department,
+      });
       if (result === false) return;
       onClose();
     } catch {
@@ -120,6 +136,47 @@ export function ExportModeModal({
         )}
 
         <p className="text-sm text-text-secondary">{description}</p>
+
+        {scopedDepartment ? (
+          <div className="rounded border border-border bg-gray-50 px-3 py-2 text-xs text-text-secondary">
+            <span className="font-bold text-foreground">Department:</span> Limited to {scopedDepartment}
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            <label
+              htmlFor="export-department-select"
+              className="block text-sm font-bold text-foreground"
+            >
+              Department Scope
+            </label>
+            <select
+              id="export-department-select"
+              disabled={exporting}
+              value={department}
+              onChange={(e) => setDepartment(e.target.value)}
+              className="h-10 w-full rounded border border-border bg-white px-3 text-sm font-medium outline-none transition focus:border-maroon focus:ring-1 focus:ring-maroon disabled:opacity-60"
+            >
+              <option value="all">All Departments (Combined Sheet)</option>
+              <option value="by_department">
+                Split by Department (Multi-Sheet Tabs)
+              </option>
+              <optgroup label="Single Department">
+                {departments.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept} only
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+            <p className="text-xs text-text-muted">
+              {department === "by_department"
+                ? "Creates an Excel workbook with an 'All Departments' sheet plus dedicated tabs for each department."
+                : department === "all"
+                  ? "Consolidates all students into a single sheet."
+                  : `Exports only ${department} students.`}
+            </p>
+          </div>
+        )}
 
         <fieldset
           disabled={exporting}

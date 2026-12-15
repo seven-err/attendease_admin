@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import { AttendanceRosterTable } from "@/components/attendance/AttendanceRosterTable";
@@ -35,6 +35,7 @@ type SessionAttendancePanelProps = {
   sessionDate?: string;
   mainSessionName?: string | null;
   sessionPenalties?: PenaltySessionContext | null;
+  scopedDepartment?: string | null;
 };
 
 export function SessionAttendancePanel({
@@ -43,6 +44,7 @@ export function SessionAttendancePanel({
   sessionDate,
   mainSessionName,
   sessionPenalties = null,
+  scopedDepartment = null,
 }: SessionAttendancePanelProps) {
   const [rows, setRows] = useState<SessionAttendanceRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -59,7 +61,9 @@ export function SessionAttendancePanel({
     setStatusFilter,
     summaryRows,
     filteredRows,
-  } = useAttendanceRosterFilters(rows);
+    departmentFilter,
+    setDepartmentFilter,
+  } = useAttendanceRosterFilters(rows, scopedDepartment ?? "all");
 
   const loadRoster = useCallback(() => {
     startTransition(async () => {
@@ -128,6 +132,7 @@ export function SessionAttendancePanel({
   async function handleExport({
     mode,
     summaryColumns,
+    department,
   }: ExportModeSelection): Promise<boolean> {
     const result = await exportSessionRosterWorkbook({
       rows: filteredRows,
@@ -138,6 +143,7 @@ export function SessionAttendancePanel({
       exportMode: mode,
       summaryColumns,
       sessionPenalties: normalizedPenalties,
+      departmentFilter: department,
     });
     if (!result.success) {
       setError(result.error);
@@ -156,6 +162,9 @@ export function SessionAttendancePanel({
             onSearchChange={setSearch}
             yearFilter={yearFilter}
             onYearFilterChange={setYearFilter}
+            departmentFilter={departmentFilter}
+            onDepartmentFilterChange={setDepartmentFilter}
+            showDepartmentFilter={!scopedDepartment}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}
             showStatusFilter
@@ -178,6 +187,8 @@ export function SessionAttendancePanel({
         onExport={handleExport}
         disabled={filteredRows.length === 0}
         recordCount={filteredRows.length}
+        scopedDepartment={scopedDepartment}
+        initialDepartment={departmentFilter}
       />
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">

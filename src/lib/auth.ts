@@ -1,4 +1,5 @@
 import { cache } from "react";
+import { isAuthSessionMissingError } from "@supabase/supabase-js";
 import {
   ADMIN_ROLE,
   DEPARTMENT_ADMIN_ROLE,
@@ -70,34 +71,47 @@ async function loadDepartmentAdminPermissions(
 /** Active portal user (super admin or department admin). Request-memoized. */
 export const getPortalProfile = cache(
   async (): Promise<PortalProfile | null> => {
-    try {
-      const supabase = await createClient();
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+    const supabase = await createClient();
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser();
 
-      if (!user) return null;
-
-      const { data, error } = await supabase
-        .from("users")
-        .select("id, full_name, email, role, status, department")
-        .eq("id", user.id)
-        .in("role", [...PORTAL_ROLES])
-        .eq("status", "active")
-        .maybeSingle();
-
-      if (error || !data) return null;
-
-      const permissions =
-        data.role === DEPARTMENT_ADMIN_ROLE
-          ? await loadDepartmentAdminPermissions(data.id)
-          : permissionsFor(ADMIN_ROLE);
-
-      return mapPortalProfile(data, user.email ?? "", permissions);
-    } catch {
-      // Supabase unreachable — treat as signed out so pages can redirect cleanly.
-      return null;
+    if (authError) {
+      if (
+        isAuthSessionMissingError(authError) ||
+        authError.status === 401 ||
+        authError.status === 403
+      ) {
+        return null;
+      }
+      throw new Error("Unable to verify your session. Please try again.", {
+        cause: authError,
+      });
     }
+    if (!user) return null;
+
+    const { data, error } = await supabase
+      .from("users")
+      .select("id, full_name, email, role, status, department")
+      .eq("id", user.id)
+      .in("role", [...PORTAL_ROLES])
+      .eq("status", "active")
+      .maybeSingle();
+
+    if (error) {
+      throw new Error("Unable to load your profile. Please try again.", {
+        cause: error,
+      });
+    }
+    if (!data) return null;
+
+    const permissions =
+      data.role === DEPARTMENT_ADMIN_ROLE
+        ? await loadDepartmentAdminPermissions(data.id)
+        : permissionsFor(ADMIN_ROLE);
+
+    return mapPortalProfile(data, user.email ?? "", permissions);
   }
 );
 

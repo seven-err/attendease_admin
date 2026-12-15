@@ -52,6 +52,7 @@ type AttendanceManagerProps = {
   canEdit: boolean;
   canVoid: boolean;
   canExport: boolean;
+  scopedDepartment?: string | null;
 };
 
 export function AttendanceManager({
@@ -59,6 +60,7 @@ export function AttendanceManager({
   canEdit,
   canVoid,
   canExport,
+  scopedDepartment = null,
 }: AttendanceManagerProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -100,7 +102,9 @@ export function AttendanceManager({
     setStatusFilter,
     summaryRows,
     filteredRows,
-  } = useAttendanceRosterFilters(rows);
+    departmentFilter,
+    setDepartmentFilter,
+  } = useAttendanceRosterFilters(rows, scopedDepartment ?? "all");
 
   const loadRoster = useCallback(
     (sessionId: string) => {
@@ -231,6 +235,7 @@ export function AttendanceManager({
   async function handleExport({
     mode,
     summaryColumns,
+    department,
   }: ExportModeSelection): Promise<boolean> {
     if (!selectedId) return false;
     setError(null);
@@ -238,7 +243,8 @@ export function AttendanceManager({
       selectedId,
       statusFilter,
       mode,
-      summaryColumns
+      summaryColumns,
+      department
     );
     if (!result.success) {
       setError(result.error);
@@ -298,6 +304,8 @@ export function AttendanceManager({
           onExport={handleExport}
           disabled={!selectedId || filteredRows.length === 0}
           recordCount={filteredRows.length}
+          scopedDepartment={scopedDepartment}
+          initialDepartment={departmentFilter}
         />
 
         <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
@@ -371,6 +379,9 @@ export function AttendanceManager({
                   onSearchChange={setSearch}
                   yearFilter={yearFilter}
                   onYearFilterChange={setYearFilter}
+                  departmentFilter={departmentFilter}
+                  onDepartmentFilterChange={setDepartmentFilter}
+                  showDepartmentFilter={!scopedDepartment}
                   statusFilter={statusFilter}
                   onStatusFilterChange={setStatusFilter}
                   showStatusFilter

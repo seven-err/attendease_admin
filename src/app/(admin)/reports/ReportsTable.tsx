@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { Badge } from "@/components/ui/Badge";
@@ -101,6 +101,7 @@ export function ReportsTable({
     sessionIds,
     mode,
     summaryColumns,
+    department,
   }: ExportSessionSelection): Promise<boolean> {
     const sessionTitles = Object.fromEntries(
       sessionOptions.map((s) => [s.id, s.title])
@@ -110,7 +111,8 @@ export function ReportsTable({
       sessionIds,
       sessionTitles,
       mode,
-      summaryColumns
+      summaryColumns,
+      department
     );
     if (!result.success) return false;
 
@@ -125,7 +127,7 @@ export function ReportsTable({
           <h2 className="text-2xl font-bold">Reports & Analytics</h2>
           <p className="text-sm text-text-secondary">
             Attendance insights and exportable records
-            {isPending && " Â· Updating..."}
+            {isPending && " · Updating..."}
           </p>
         </div>
         {canExport && (
@@ -148,6 +150,8 @@ export function ReportsTable({
           sessions={sessionOptions}
           recordCountBySession={recordCountBySession}
           onExport={exportSelectedSessions}
+          scopedDepartment={scopedDepartment}
+          initialDepartment={query.department}
         />
       )}
 

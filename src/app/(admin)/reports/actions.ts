@@ -1,11 +1,13 @@
 "use server";
 
+import { writeAuditLog } from "@/lib/admin/audit";
 import { getPortalProfile } from "@/lib/auth";
 import { can, scopedDepartment } from "@/lib/permissions";
 import {
   buildAttendanceExportFilename,
   buildDetailedSheetRows,
   buildSummarySheetRows,
+  buildWorkbookSheets,
   normalizeSummaryStatusColumns,
   type AttendanceExportMode,
   type SummaryStatusColumn,
@@ -49,7 +51,8 @@ export async function exportReports(
   sessionIds: string[],
   sessionTitles: Record<string, string>,
   exportMode: AttendanceExportMode = "detailed",
-  summaryColumns?: SummaryStatusColumn[]
+  summaryColumns?: SummaryStatusColumn[],
+  departmentFilter?: string
 ): Promise<ReportExportResult> {
   const profile = await getPortalProfile();
   if (!profile || !can(profile, "reports.export")) {
@@ -63,8 +66,23 @@ export async function exportReports(
     exportMode === "summary" ? "summary" : "detailed";
   const columns = normalizeSummaryStatusColumns(summaryColumns);
 
+  const scope = scopedDepartment(profile);
+  const effectiveDept =
+    scope ?? (departmentFilter?.trim() || params.department || "all");
+
+  const queryParams: ReportsQueryParams = {
+    ...params,
+    department:
+      scope ??
+      (effectiveDept === "by_department"
+        ? undefined
+        : effectiveDept !== "all"
+          ? effectiveDept
+          : undefined),
+  };
+
   const records = await getFilteredReportRecordsForExport(
-    applyDepartmentScope(profile, params),
+    queryParams,
     sessionIds
   );
 
@@ -85,22 +103,37 @@ export async function exportReports(
     sessionTitle: singleTitle,
     date: dateLabel,
     statusFilter: params.status,
+    department: effectiveDept,
     exportMode: mode,
   });
 
-  const sheetRows =
-    mode === "summary"
-      ? buildSummarySheetRows(records, {
-          // Total Sessions only applies when rolling up multiple sessions
-          // (typically sub-sessions under a main session).
-          includeTotalSessions: sessionIds.length > 1,
-          summaryColumns: columns,
-        })
-      : buildDetailedSheetRows(records);
+  const sheets = buildWorkbookSheets(records, {
+    exportMode: mode,
+    summaryColumns: columns,
+    departmentFilter: effectiveDept,
+    defaultSheetName: "Reports",
+    includeTotalSessions: sessionIds.length > 1,
+  });
+
+  await writeAuditLog(profile, {
+    action: "attendance.export",
+    targetType: "reports",
+    department:
+      effectiveDept !== "all" && effectiveDept !== "by_department"
+        ? effectiveDept
+        : null,
+    metadata: {
+      count: records.length,
+      sessionCount: sessionIds.length,
+      departmentFilter: effectiveDept,
+      exportMode: mode,
+      summaryColumns: mode === "summary" ? columns : undefined,
+    },
+  });
 
   return {
     success: true as const,
-    file: buildXlsxBase64([{ name: "Reports", rows: sheetRows }]),
+    file: buildXlsxBase64(sheets),
     filename,
   };
 }

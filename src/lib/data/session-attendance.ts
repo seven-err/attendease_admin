@@ -30,6 +30,7 @@ type StudentRow = {
 
 type AttendanceLogRow = {
   id: string;
+  session_id?: string;
   student_id: string | null;
   person_id: string | null;
   checker_id: string | null;
@@ -54,20 +55,43 @@ type SessionScope = Pick<
   "department" | "course" | "year_level"
 >;
 
+export type SessionUserMeta = {
+  id: string;
+  full_name?: string | null;
+  checker_scope: string | null;
+  checker_audience: string | null;
+};
+
+export type SessionCountInput = {
+  id: string;
+  department: string | null;
+  course: string | null;
+  year_level: string | null;
+  created_by?: string | null;
+  assigned_checker_id?: string | null;
+};
+
+type SessionRosterMeta = {
+  id: string;
+  department: string | null;
+  course: string | null;
+  year_level: string | null;
+  created_by: string | null;
+  assigned_checker_id: string | null;
+};
+
 type SupabaseClient = Awaited<ReturnType<typeof createClient>>;
 
 const STUDENT_PAGE_SIZE = 1000;
 /**
- * Keep `.in(id, …)` chunks small. Large UUID lists (≈200–400+) make the
- * PostgREST URL fail and return an empty list — the same failure mode
- * fixed for students.ts via !inner. Session rosters still need an unfiltered
- * academic embed so "latest record" matching stays correct, so we chunk
- * instead of switching to !inner.
+ * Keep `.in(id, …)` chunks bounded so PostgREST URLs never exceed proxy limits
+ * while running chunks with bounded concurrency to avoid sequential roundtrips.
  */
-const STUDENT_ID_CHUNK_SIZE = 50;
+const STUDENT_ID_CHUNK_SIZE = 100;
 const SESSION_ID_CHUNK_SIZE = 50;
 const LOG_PAGE_SIZE = 1000;
 const ACADEMIC_ID_PAGE_SIZE = 1000;
+const QUERY_CONCURRENCY = 6;
 
 const STUDENT_ROSTER_SELECT = `
   id,
@@ -85,7 +109,28 @@ const LOG_COUNT_SELECT =
   "session_id, student_id, person_id, scanned_at, time_out_at, attendance_status, device_id";
 
 const LOG_ROSTER_SELECT =
-  "id, student_id, person_id, checker_id, scanned_at, time_out_at, attendance_status, device_id";
+  "id, session_id, student_id, person_id, checker_id, scanned_at, time_out_at, attendance_status, device_id";
+
+async function mapConcurrent<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => PromiseLike<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const current = nextIndex++;
+      results[current] = await worker(items[current]);
+    }
+  }
+
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
 
 function pickLatestAcademic(
   records: StudentRow["student_academic_records"]
@@ -114,6 +159,14 @@ function splitScopeValues(
     .map((part) => part.trim())
     .filter(Boolean);
   return parts.length > 0 ? parts : null;
+}
+
+function hasMultiValueScope(session: SessionScope): boolean {
+  return (
+    Boolean(session.department?.includes(",")) ||
+    Boolean(session.course?.includes(",")) ||
+    Boolean(session.year_level?.includes(","))
+  );
 }
 
 function scopeFilterMatches(
@@ -154,6 +207,33 @@ function hasScopeFilter(session: SessionScope): boolean {
   return Boolean(session.department || session.course || session.year_level);
 }
 
+function isStaffOrgUnit(department: string | null | undefined): boolean {
+  const trimmed = department?.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return STAFF_ORG_UNITS.some((unit) => unit.toLowerCase() === lower);
+}
+
+/**
+ * Only employee-only checkers (`checker_scope === "employee"` or
+ * `checker_audience === "staff" | "employee"`) make an empty session a staff
+ * session by metadata. Checkers with `checker_audience === "both"` handle both
+ * students and employees; their sessions are classified as staff when they have
+ * a staff org unit department or employee-only scans.
+ */
+function isStaffOnlyUser(
+  user: Pick<SessionUserMeta, "checker_scope" | "checker_audience"> | undefined
+): boolean {
+  if (!user) return false;
+  const scope = (user.checker_scope ?? "").trim();
+  const audience = (user.checker_audience ?? "").trim();
+  return (
+    scope === "employee" ||
+    audience === "staff" ||
+    audience === "employee"
+  );
+}
+
 /**
  * Student IDs that have at least one academic row matching the session scope.
  * Paginated — a single unscoped-by-year department query can exceed the
@@ -167,32 +247,46 @@ async function getCandidateStudentIds(
     return null;
   }
 
-  const studentIds = new Set<string>();
-  let from = 0;
+  const departments = splitScopeValues(session.department);
+  const courses = splitScopeValues(session.course);
+  const yearLevels = splitScopeValues(session.year_level);
 
-  while (true) {
+  const buildPageQuery = (from: number, includeCount: boolean) => {
     let query = supabase
       .from("student_academic_records")
-      .select("student_id")
+      .select("student_id", includeCount ? { count: "exact" } : undefined)
       .order("student_id", { ascending: true })
       .range(from, from + ACADEMIC_ID_PAGE_SIZE - 1);
 
-    const departments = splitScopeValues(session.department);
     if (departments) query = query.in("department", departments);
-    const courses = splitScopeValues(session.course);
     if (courses) query = query.in("course", courses);
-    const yearLevels = splitScopeValues(session.year_level);
     if (yearLevels) query = query.in("year_level", yearLevels);
+    return query;
+  };
 
-    const { data, error } = await query;
-    if (error || !data?.length) break;
+  const first = await buildPageQuery(0, true);
+  if (first.error || !first.data?.length) return [];
 
-    for (const row of data) {
-      if (row.student_id) studentIds.add(row.student_id as string);
+  const studentIds = new Set<string>();
+  for (const row of first.data) {
+    if (row.student_id) studentIds.add(row.student_id as string);
+  }
+
+  const total = first.count ?? first.data.length;
+  if (total > ACADEMIC_ID_PAGE_SIZE) {
+    const offsets: number[] = [];
+    for (let from = ACADEMIC_ID_PAGE_SIZE; from < total; from += ACADEMIC_ID_PAGE_SIZE) {
+      offsets.push(from);
     }
-
-    if (data.length < ACADEMIC_ID_PAGE_SIZE) break;
-    from += ACADEMIC_ID_PAGE_SIZE;
+    const pages = await mapConcurrent(offsets, QUERY_CONCURRENCY, (from) =>
+      buildPageQuery(from, false)
+    );
+    for (const page of pages) {
+      if (page.error || !page.data) continue;
+      for (const row of page.data) {
+        if (row.student_id) studentIds.add(row.student_id as string);
+      }
+    }
   }
 
   return [...studentIds];
@@ -204,9 +298,8 @@ async function fetchActiveStudentsByIds(
 ): Promise<StudentRow[]> {
   if (studentIds.length === 0) return [];
 
-  const students: StudentRow[] = [];
-
-  for (const ids of chunkIds(studentIds, STUDENT_ID_CHUNK_SIZE)) {
+  const chunks = chunkIds(studentIds, STUDENT_ID_CHUNK_SIZE);
+  const results = await mapConcurrent(chunks, QUERY_CONCURRENCY, async (ids) => {
     const { data, error } = await supabase
       .from("students")
       .select(STUDENT_ROSTER_SELECT)
@@ -214,11 +307,11 @@ async function fetchActiveStudentsByIds(
       .in("id", ids)
       .order("student_number", { ascending: true });
 
-    if (error || !data) continue;
-    students.push(...(data as StudentRow[]));
-  }
+    if (error || !data) return [] as StudentRow[];
+    return data as StudentRow[];
+  });
 
-  return students;
+  return results.flat();
 }
 
 /**
@@ -232,43 +325,55 @@ async function fetchStudentsByIdsWithoutStatusFilter(
 ): Promise<StudentRow[]> {
   if (studentIds.length === 0) return [];
 
-  const students: StudentRow[] = [];
-
-  for (const ids of chunkIds(studentIds, STUDENT_ID_CHUNK_SIZE)) {
+  const chunks = chunkIds(studentIds, STUDENT_ID_CHUNK_SIZE);
+  const results = await mapConcurrent(chunks, QUERY_CONCURRENCY, async (ids) => {
     const { data, error } = await supabase
       .from("students")
       .select(STUDENT_ROSTER_SELECT)
       .in("id", ids)
       .order("student_number", { ascending: true });
 
-    if (error || !data) continue;
-    students.push(...(data as StudentRow[]));
-  }
+    if (error || !data) return [] as StudentRow[];
+    return data as StudentRow[];
+  });
 
-  return students;
+  return results.flat();
 }
 
 async function fetchAllActiveStudents(
   supabase: SupabaseClient
 ): Promise<StudentRow[]> {
-  const students: StudentRow[] = [];
-  let from = 0;
+  const first = await supabase
+    .from("students")
+    .select(STUDENT_ROSTER_SELECT, { count: "exact" })
+    .eq("student_status", "Active")
+    .order("student_number", { ascending: true })
+    .range(0, STUDENT_PAGE_SIZE - 1);
 
-  while (true) {
-    const to = from + STUDENT_PAGE_SIZE - 1;
-    const { data, error } = await supabase
-      .from("students")
-      .select(STUDENT_ROSTER_SELECT)
-      .eq("student_status", "Active")
-      .order("student_number", { ascending: true })
-      .range(from, to);
+  if (first.error || !first.data?.length) return [];
 
-    if (error || !data?.length) break;
+  const students: StudentRow[] = [...(first.data as StudentRow[])];
+  const total = first.count ?? students.length;
 
-    students.push(...(data as StudentRow[]));
+  if (total > STUDENT_PAGE_SIZE) {
+    const offsets: number[] = [];
+    for (let from = STUDENT_PAGE_SIZE; from < total; from += STUDENT_PAGE_SIZE) {
+      offsets.push(from);
+    }
+    const pages = await mapConcurrent(offsets, QUERY_CONCURRENCY, async (from) => {
+      const { data, error } = await supabase
+        .from("students")
+        .select(STUDENT_ROSTER_SELECT)
+        .eq("student_status", "Active")
+        .order("student_number", { ascending: true })
+        .range(from, from + STUDENT_PAGE_SIZE - 1);
 
-    if (data.length < STUDENT_PAGE_SIZE) break;
-    from += STUDENT_PAGE_SIZE;
+      if (error || !data) return [] as StudentRow[];
+      return data as StudentRow[];
+    });
+    for (const page of pages) {
+      students.push(...page);
+    }
   }
 
   return students;
@@ -312,19 +417,35 @@ const STAFF_ROSTER_SELECT = `
   )
 `;
 
+function toStaffAssignmentList(
+  assignments: StaffPersonRow["staff_assignments"]
+): StaffAssignmentRow[] {
+  if (Array.isArray(assignments)) return assignments;
+  return assignments ? [assignments] : [];
+}
+
 function pickLatestStaffAssignment(
   assignments: StaffPersonRow["staff_assignments"]
 ): StaffAssignmentRow | undefined {
-  const list = Array.isArray(assignments)
-    ? assignments
-    : assignments
-      ? [assignments]
-      : [];
+  return toStaffAssignmentList(assignments).reduce<StaffAssignmentRow | undefined>(
+    (latest, row) => {
+      if (!latest || row.created_at > latest.created_at) return row;
+      return latest;
+    },
+    undefined
+  );
+}
 
-  return list.reduce<StaffAssignmentRow | undefined>((latest, row) => {
-    if (!latest || row.created_at > latest.created_at) return row;
-    return latest;
-  }, undefined);
+function staffMatchesDepartment(
+  person: StaffPersonRow,
+  department: string | null | undefined
+): boolean {
+  if (!department?.trim()) return true;
+  return toStaffAssignmentList(person.staff_assignments).some(
+    (assignment) =>
+      assignment.status === "active" &&
+      scopeFilterMatches(department, assignment.department)
+  );
 }
 
 /**
@@ -335,17 +456,15 @@ async function fetchActiveStaffForScope(
   supabase: SupabaseClient,
   department: string | null
 ): Promise<StaffPersonRow[]> {
-  const staff: StaffPersonRow[] = [];
-  let from = 0;
-
-  while (true) {
+  const buildPageQuery = (from: number, includeCount: boolean) => {
     let query = supabase
       .from("people")
       .select(
         STAFF_ROSTER_SELECT.replace(
           "staff_assignments (",
           "staff_assignments!inner ("
-        )
+        ),
+        includeCount ? { count: "exact" } : undefined
       )
       .eq("person_kind", "staff")
       .eq("person_status", "Active")
@@ -356,14 +475,29 @@ async function fetchActiveStaffForScope(
     if (department) {
       query = query.eq("staff_assignments.department", department);
     }
+    return query;
+  };
 
-    const { data, error } = await query;
-    if (error || !data?.length) break;
+  const first = await buildPageQuery(0, true);
+  if (first.error || !first.data?.length) return [];
 
-    staff.push(...(data as unknown as StaffPersonRow[]));
+  const staff: StaffPersonRow[] = [
+    ...(first.data as unknown as StaffPersonRow[]),
+  ];
+  const total = first.count ?? staff.length;
 
-    if (data.length < STUDENT_PAGE_SIZE) break;
-    from += STUDENT_PAGE_SIZE;
+  if (total > STUDENT_PAGE_SIZE) {
+    const offsets: number[] = [];
+    for (let from = STUDENT_PAGE_SIZE; from < total; from += STUDENT_PAGE_SIZE) {
+      offsets.push(from);
+    }
+    const pages = await mapConcurrent(offsets, QUERY_CONCURRENCY, (from) =>
+      buildPageQuery(from, false)
+    );
+    for (const page of pages) {
+      if (page.error || !page.data) continue;
+      staff.push(...(page.data as unknown as StaffPersonRow[]));
+    }
   }
 
   return staff;
@@ -376,9 +510,8 @@ async function fetchStaffPeopleByIds(
 ): Promise<StaffPersonRow[]> {
   if (personIds.length === 0) return [];
 
-  const staff: StaffPersonRow[] = [];
-
-  for (const ids of chunkIds(personIds, STUDENT_ID_CHUNK_SIZE)) {
+  const chunks = chunkIds(personIds, STUDENT_ID_CHUNK_SIZE);
+  const results = await mapConcurrent(chunks, QUERY_CONCURRENCY, async (ids) => {
     const { data, error } = await supabase
       .from("people")
       .select(STAFF_ROSTER_SELECT)
@@ -386,11 +519,11 @@ async function fetchStaffPeopleByIds(
       .in("id", ids)
       .order("person_number", { ascending: true });
 
-    if (error || !data) continue;
-    staff.push(...(data as unknown as StaffPersonRow[]));
-  }
+    if (error || !data) return [] as StaffPersonRow[];
+    return data as unknown as StaffPersonRow[];
+  });
 
-  return staff;
+  return results.flat();
 }
 
 async function fetchPagedLogsForSessionIds<T>(
@@ -400,28 +533,49 @@ async function fetchPagedLogsForSessionIds<T>(
 ): Promise<T[]> {
   if (!sessionIds.length) return [];
 
-  const logs: T[] = [];
-
-  for (const ids of chunkIds(sessionIds, SESSION_ID_CHUNK_SIZE)) {
-    let from = 0;
-    while (true) {
-      const { data, error } = await supabase
+  const chunks = chunkIds(sessionIds, SESSION_ID_CHUNK_SIZE);
+  const chunkResults = await mapConcurrent(
+    chunks,
+    QUERY_CONCURRENCY,
+    async (ids) => {
+      const first = await supabase
         .from("attendance_logs")
-        .select(select)
+        .select(select, { count: "exact" })
         .in("session_id", ids)
         .order("id", { ascending: true })
-        .range(from, from + LOG_PAGE_SIZE - 1);
+        .range(0, LOG_PAGE_SIZE - 1);
 
-      if (error || !data?.length) break;
+      if (first.error || !first.data?.length) return [] as T[];
 
-      logs.push(...(data as T[]));
+      const chunkLogs: T[] = [...(first.data as T[])];
+      const total = first.count ?? chunkLogs.length;
 
-      if (data.length < LOG_PAGE_SIZE) break;
-      from += LOG_PAGE_SIZE;
+      if (total > LOG_PAGE_SIZE) {
+        const offsets: number[] = [];
+        for (let from = LOG_PAGE_SIZE; from < total; from += LOG_PAGE_SIZE) {
+          offsets.push(from);
+        }
+        const pages = await mapConcurrent(offsets, QUERY_CONCURRENCY, async (from) => {
+          const { data, error } = await supabase
+            .from("attendance_logs")
+            .select(select)
+            .in("session_id", ids)
+            .order("id", { ascending: true })
+            .range(from, from + LOG_PAGE_SIZE - 1);
+
+          if (error || !data) return [] as T[];
+          return data as T[];
+        });
+        for (const page of pages) {
+          chunkLogs.push(...page);
+        }
+      }
+
+      return chunkLogs;
     }
-  }
+  );
 
-  return logs;
+  return chunkResults.flat();
 }
 
 async function fetchLogsForSessionIds(
@@ -435,108 +589,164 @@ async function fetchLogsForSessionIds(
   );
 }
 
-async function fetchRosterLogsForSession(
+async function fetchRosterLogsForSessions(
   supabase: SupabaseClient,
-  sessionId: string
+  sessionIds: string[]
 ): Promise<AttendanceLogRow[]> {
   return fetchPagedLogsForSessionIds<AttendanceLogRow>(
     supabase,
-    [sessionId],
+    sessionIds,
     LOG_ROSTER_SELECT
   );
 }
 
-function tallyScopedCounts(
+function addResolvedStatusToCounts(
+  counts: SessionLogCounts,
+  status: SessionAttendanceRow["attendance_status"]
+): void {
+  if (status === "Present") counts.present++;
+  else if (status === "Late") counts.late++;
+  else if (status === "Late (Excused)") counts.lateExcused++;
+  else if (status === "Absent" || status === "Voided") counts.absent++;
+}
+
+function tallyScopedStudentCounts(
   students: StudentRow[],
   session: SessionScope,
   logByStudent: Map<string, AttendanceLogCountRow>
 ): SessionLogCounts {
   const sessionCounts = emptyLogCounts();
+  const seenStudentIds = new Set<string>();
 
   for (const student of students) {
     const academic = pickLatestAcademic(student.student_academic_records);
     if (!studentMatchesSession(academic, session)) continue;
 
+    seenStudentIds.add(student.id);
     const log = logByStudent.get(student.id);
-    const status =
-      log?.device_id === "__voided__"
-        ? "Voided"
-        : resolveAttendanceStatus(
-            log?.scanned_at,
-            log?.time_out_at,
-            log?.attendance_status
-          );
+    addResolvedStatusToCounts(sessionCounts, resolveRosterStatus(log));
+  }
 
-    if (status === "Present") sessionCounts.present++;
-    else if (status === "Late") sessionCounts.late++;
-    else if (status === "Late (Excused)") sessionCounts.lateExcused++;
-    else if (status === "Absent" || status === "Voided") sessionCounts.absent++;
+  // Include scans from guests/inactive students outside the session scope so
+  // counts match the session detail roster.
+  for (const [studentId, log] of logByStudent) {
+    if (seenStudentIds.has(studentId)) continue;
+    addResolvedStatusToCounts(sessionCounts, resolveRosterStatus(log));
   }
 
   return sessionCounts;
 }
 
+function tallyStaffSessionCountsFromData(
+  allActiveStaff: StaffPersonRow[],
+  department: string | null,
+  sessionLogs: AttendanceLogCountRow[]
+): SessionLogCounts {
+  const logByPerson = new Map<string, AttendanceLogCountRow>();
+  for (const log of sessionLogs) {
+    if (!log.student_id && log.person_id) {
+      logByPerson.set(log.person_id, log);
+    }
+  }
+
+  const sessionCounts = emptyLogCounts();
+  const seenPersonIds = new Set<string>();
+
+  for (const person of allActiveStaff) {
+    if (!staffMatchesDepartment(person, department)) continue;
+    seenPersonIds.add(person.id);
+    addResolvedStatusToCounts(
+      sessionCounts,
+      resolveRosterStatus(logByPerson.get(person.id))
+    );
+  }
+
+  for (const [personId, log] of logByPerson) {
+    if (seenPersonIds.has(personId)) continue;
+    addResolvedStatusToCounts(sessionCounts, resolveRosterStatus(log));
+  }
+
+  return sessionCounts;
+}
+
+async function fetchUsersMetaByIds(
+  supabase: SupabaseClient,
+  userIds: string[],
+  existing?: Map<string, SessionUserMeta>
+): Promise<Map<string, SessionUserMeta>> {
+  const result = new Map<string, SessionUserMeta>(existing ?? []);
+  const missing = userIds.filter((id) => !result.has(id));
+  if (missing.length === 0) return result;
+
+  const chunks = chunkIds(missing, STUDENT_ID_CHUNK_SIZE);
+  const rows = await mapConcurrent(chunks, QUERY_CONCURRENCY, async (ids) => {
+    const { data } = await supabase
+      .from("users")
+      .select("id, full_name, checker_scope, checker_audience")
+      .in("id", ids);
+    return (data ?? []) as SessionUserMeta[];
+  });
+
+  for (const user of rows.flat()) {
+    result.set(user.id, user);
+  }
+
+  return result;
+}
+
 /**
  * Session audience based on session metadata: employee (staff) sessions are
- * those scoped to a staff org unit, or created/checked by an employee-scope
+ * those scoped to a staff org unit, or created/checked by an employee-only
  * checker. Callers additionally treat sessions whose scans are exclusively
- * employees as staff sessions so legacy records stay visible.
+ * employees as staff sessions so legacy and "both"-checker records stay accurate.
  */
 async function isStaffAudienceSession(
   supabase: SupabaseClient,
-  sessionId: string,
-  department?: string | null
+  session: {
+    id: string;
+    department?: string | null;
+    created_by?: string | null;
+    assigned_checker_id?: string | null;
+  }
 ): Promise<boolean> {
-  if (
-    department &&
-    STAFF_ORG_UNITS.some(
-      (unit) => unit.toLowerCase() === department.trim().toLowerCase()
-    )
-  ) {
+  if (isStaffOrgUnit(session.department)) {
     return true;
   }
 
-  const { data: sessionRow } = await supabase
-    .from("attendance_sessions")
-    .select("created_by, assigned_checker_id")
-    .eq("id", sessionId)
-    .maybeSingle();
+  let createdBy = session.created_by;
+  let assignedCheckerId = session.assigned_checker_id;
+
+  if (createdBy === undefined && assignedCheckerId === undefined) {
+    const { data: sessionRow } = await supabase
+      .from("attendance_sessions")
+      .select("created_by, assigned_checker_id")
+      .eq("id", session.id)
+      .maybeSingle();
+    createdBy = sessionRow?.created_by ?? null;
+    assignedCheckerId = sessionRow?.assigned_checker_id ?? null;
+  }
 
   const userIds = [
     ...new Set(
-      [sessionRow?.created_by, sessionRow?.assigned_checker_id].filter(
-        (id): id is string => Boolean(id)
-      )
+      [createdBy, assignedCheckerId].filter((id): id is string => Boolean(id))
     ),
   ];
 
   if (userIds.length > 0) {
-    const { data: users } = await supabase
-      .from("users")
-      .select("checker_scope, checker_audience")
-      .in("id", userIds);
-
-    for (const user of users ?? []) {
-      const scope = (user.checker_scope ?? "") as string;
-      const audience = (user.checker_audience ?? "") as string;
-      if (
-        scope === "employee" ||
-        audience === "staff" ||
-        audience === "employee" ||
-        audience === "both"
-      ) {
-        return true;
-      }
+    const usersMap = await fetchUsersMetaByIds(supabase, userIds);
+    for (const id of userIds) {
+      if (isStaffOnlyUser(usersMap.get(id))) return true;
     }
   }
 
   return false;
 }
 
-/** Session IDs in the batch that belong to the employee (staff) audience. */
+/** Session IDs in the batch that belong to the employee (staff) audience by metadata. */
 async function getStaffAudienceSessionIds(
   supabase: SupabaseClient,
-  sessions: SessionCountInput[]
+  sessions: SessionCountInput[],
+  preloadedUsers?: Map<string, SessionUserMeta>
 ): Promise<Set<string>> {
   const result = new Set<string>();
   if (!sessions.length) return result;
@@ -544,63 +754,78 @@ async function getStaffAudienceSessionIds(
   const userIds = new Set<string>();
   const rowsById = new Map<
     string,
-    { department: string | null; created_by: string | null; assigned_checker_id: string | null }
+    {
+      department: string | null;
+      created_by: string | null;
+      assigned_checker_id: string | null;
+    }
   >();
 
-  for (const ids of chunkIds(
-    sessions.map((session) => session.id),
-    SESSION_ID_CHUNK_SIZE
-  )) {
-    const { data } = await supabase
-      .from("attendance_sessions")
-      .select("id, department, created_by, assigned_checker_id")
-      .in("id", ids);
-
-    for (const row of data ?? []) {
-      rowsById.set(row.id as string, {
-        department: ((row.department as string | null) ?? "").trim() || null,
-        created_by: (row.created_by as string | null) ?? null,
-        assigned_checker_id:
-          (row.assigned_checker_id as string | null) ?? null,
+  const needSessionMetaIds: string[] = [];
+  for (const session of sessions) {
+    if (isStaffOrgUnit(session.department)) {
+      result.add(session.id);
+      continue;
+    }
+    if (
+      session.created_by !== undefined ||
+      session.assigned_checker_id !== undefined
+    ) {
+      const createdBy = session.created_by ?? null;
+      const assignedCheckerId = session.assigned_checker_id ?? null;
+      rowsById.set(session.id, {
+        department: session.department?.trim() || null,
+        created_by: createdBy,
+        assigned_checker_id: assignedCheckerId,
       });
-      for (const id of [row.created_by, row.assigned_checker_id]) {
-        if (typeof id === "string") userIds.add(id);
-      }
+      if (createdBy) userIds.add(createdBy);
+      if (assignedCheckerId) userIds.add(assignedCheckerId);
+    } else {
+      needSessionMetaIds.push(session.id);
     }
   }
 
-  const usersWithStaffAudience = new Set<string>();
-  for (const ids of chunkIds([...userIds], STUDENT_ID_CHUNK_SIZE)) {
-    const { data: users } = await supabase
-      .from("users")
-      .select("id, checker_scope, checker_audience")
-      .in("id", ids);
-
-    for (const user of users ?? []) {
-      const scope = (user.checker_scope ?? "") as string;
-      const audience = (user.checker_audience ?? "") as string;
-      if (
-        scope === "employee" ||
-        audience === "staff" ||
-        audience === "employee" ||
-        audience === "both"
-      ) {
-        usersWithStaffAudience.add(user.id as string);
+  if (needSessionMetaIds.length > 0) {
+    const chunks = chunkIds(needSessionMetaIds, SESSION_ID_CHUNK_SIZE);
+    const metaResults = await mapConcurrent(
+      chunks,
+      QUERY_CONCURRENCY,
+      async (ids) => {
+        const { data } = await supabase
+          .from("attendance_sessions")
+          .select("id, department, created_by, assigned_checker_id")
+          .in("id", ids);
+        return data ?? [];
       }
+    );
+
+    for (const row of metaResults.flat()) {
+      const dept = ((row.department as string | null) ?? "").trim() || null;
+      const createdBy = (row.created_by as string | null) ?? null;
+      const assignedCheckerId =
+        (row.assigned_checker_id as string | null) ?? null;
+      rowsById.set(row.id as string, {
+        department: dept,
+        created_by: createdBy,
+        assigned_checker_id: assignedCheckerId,
+      });
+      if (createdBy) userIds.add(createdBy);
+      if (assignedCheckerId) userIds.add(assignedCheckerId);
     }
   }
+
+  const usersMap = await fetchUsersMetaByIds(
+    supabase,
+    [...userIds],
+    preloadedUsers
+  );
 
   for (const [sessionId, row] of rowsById) {
-    const staffDepartment =
-      row.department &&
-      STAFF_ORG_UNITS.some(
-        (unit) => unit.toLowerCase() === row.department?.toLowerCase()
-      );
     if (
-      staffDepartment ||
-      (row.created_by && usersWithStaffAudience.has(row.created_by)) ||
+      isStaffOrgUnit(row.department) ||
+      (row.created_by && isStaffOnlyUser(usersMap.get(row.created_by))) ||
       (row.assigned_checker_id &&
-        usersWithStaffAudience.has(row.assigned_checker_id))
+        isStaffOnlyUser(usersMap.get(row.assigned_checker_id)))
     ) {
       result.add(sessionId);
     }
@@ -609,9 +834,13 @@ async function getStaffAudienceSessionIds(
   return result;
 }
 
-function resolveRosterStatus(log:
-  | Pick<AttendanceLogRow, "device_id" | "scanned_at" | "time_out_at" | "attendance_status">
-  | undefined
+function resolveRosterStatus(
+  log:
+    | Pick<
+        AttendanceLogRow,
+        "device_id" | "scanned_at" | "time_out_at" | "attendance_status"
+      >
+    | undefined
 ): SessionAttendanceRow["attendance_status"] {
   return log?.device_id === "__voided__"
     ? "Voided"
@@ -622,16 +851,13 @@ function resolveRosterStatus(log:
       );
 }
 
-/**
- * Employee-only roster for staff sessions: active employees matching the
- * session department scope plus any scanned employee, with Absent
- * placeholders like the student roster.
- */
-async function buildStaffRoster(
-  supabase: SupabaseClient,
+function buildStaffRosterFromData(
   session: Pick<AttendanceSession, "department" | "course" | "year_level">,
-  logs: AttendanceLogRow[]
-): Promise<SessionAttendanceRow[]> {
+  logs: AttendanceLogRow[],
+  scopedStaff: StaffPersonRow[],
+  loggedStaffById: Map<string, StaffPersonRow>,
+  checkerMap: Map<string, string>
+): SessionAttendanceRow[] {
   const logByPerson = new Map<string, AttendanceLogRow>();
   for (const log of logs) {
     if (!log.student_id && log.person_id) {
@@ -639,25 +865,14 @@ async function buildStaffRoster(
     }
   }
 
-  const [scopedStaff, loggedStaff] = await Promise.all([
-    fetchActiveStaffForScope(supabase, session.department),
-    fetchStaffPeopleByIds(supabase, [...logByPerson.keys()]),
-  ]);
-
   const staffById = new Map<string, StaffPersonRow>();
-  for (const person of loggedStaff) staffById.set(person.id, person);
+  for (const personId of logByPerson.keys()) {
+    const person = loggedStaffById.get(personId);
+    if (person) staffById.set(person.id, person);
+  }
   for (const person of scopedStaff) {
     if (!staffById.has(person.id)) staffById.set(person.id, person);
   }
-
-  const checkerIds = [
-    ...new Set(
-      logs
-        .map((log) => log.checker_id)
-        .filter((id): id is string => Boolean(id))
-    ),
-  ];
-  const checkerMap = await getCheckerProfileNameMap(supabase, checkerIds);
 
   const roster: SessionAttendanceRow[] = [];
 
@@ -686,81 +901,26 @@ async function buildStaffRoster(
   return roster;
 }
 
-export async function getSessionAttendanceRoster(
-  sessionId: string
-): Promise<SessionAttendanceRow[]> {
-  const supabase = await createClient();
-
-  const { data: session, error: sessionError } = await supabase
-    .from("attendance_sessions")
-    .select("id, department, course, year_level")
-    .eq("id", sessionId)
-    .maybeSingle();
-
-  if (sessionError || !session) return [];
-
-  const typedLogs = await fetchRosterLogsForSession(supabase, sessionId);
-
-  // Employee sessions show only employees; student sessions only students.
-  // Scans answer the question cheaply; metadata classification is only needed
-  // for sessions with no scans yet (placeholder base selection).
-  const hasStaffLogs = typedLogs.some(
-    (log) => !log.student_id && log.person_id
-  );
-  const hasStudentLogs = typedLogs.some((log) => log.student_id);
-  let staffSession = hasStaffLogs && !hasStudentLogs;
-  if (!staffSession && !hasStudentLogs && !hasStaffLogs) {
-    staffSession = await isStaffAudienceSession(
-      supabase,
-      sessionId,
-      session.department
-    );
-  }
-
-  if (staffSession) {
-    return buildStaffRoster(supabase, session, typedLogs);
-  }
-
-  const students = await fetchActiveStudentsForScope(supabase, session);
-
+function buildStudentRosterFromData(
+  session: SessionScope,
+  logs: AttendanceLogRow[],
+  activeStudents: StudentRow[],
+  extraStudentsById: Map<string, StudentRow>,
+  checkerMap: Map<string, string>
+): SessionAttendanceRow[] {
   const logByStudent = new Map<string, AttendanceLogRow>();
-  for (const log of typedLogs) {
+  for (const log of logs) {
     if (log.student_id) logByStudent.set(log.student_id, log);
   }
 
-  // Scans from students outside the session scope (guests from another
-  // department/year, or inactive students) still belong to this record set.
-  const inScopeIds = new Set(students.map((student) => student.id));
-  const scannedOutOfScopeIds = [...logByStudent.keys()].filter(
-    (id) => !inScopeIds.has(id)
-  );
-  if (scannedOutOfScopeIds.length > 0) {
-    students.push(
-      ...(await fetchStudentsByIdsWithoutStatusFilter(
-        supabase,
-        scannedOutOfScopeIds
-      ))
-    );
-  }
-
-  const checkerIds = [
-    ...new Set(
-      typedLogs
-        .map((log) => log.checker_id)
-        .filter((id): id is string => Boolean(id))
-    ),
-  ];
-  const checkerMap = await getCheckerProfileNameMap(supabase, checkerIds);
-
   const roster: SessionAttendanceRow[] = [];
+  const seenIds = new Set<string>();
 
-  for (const student of students) {
+  for (const student of activeStudents) {
     const academic = pickLatestAcademic(student.student_academic_records);
     const log = logByStudent.get(student.id);
-    // In-scope students get Absent placeholders; out-of-scope students only
-    // appear when they actually scanned.
     if (!studentMatchesSession(academic, session) && !log) continue;
-    const status = resolveRosterStatus(log);
+    seenIds.add(student.id);
 
     roster.push({
       id: log?.id ?? `absent-${student.id}`,
@@ -774,7 +934,30 @@ export async function getSessionAttendanceRoster(
       scan_by: log?.checker_id
         ? (checkerMap.get(log.checker_id) ?? null)
         : null,
-      attendance_status: status,
+      attendance_status: resolveRosterStatus(log),
+      person_kind: "student",
+    });
+  }
+
+  for (const [studentId, log] of logByStudent) {
+    if (seenIds.has(studentId)) continue;
+    const student = extraStudentsById.get(studentId);
+    if (!student) continue;
+    const academic = pickLatestAcademic(student.student_academic_records);
+
+    roster.push({
+      id: log.id,
+      student_id: student.id,
+      student_number: student.student_number,
+      student_name: student.full_name,
+      department: academic?.department ?? session.department,
+      year_level: academic?.year_level ?? null,
+      time_in: log.scanned_at ?? null,
+      time_out: log.time_out_at ?? null,
+      scan_by: log.checker_id
+        ? (checkerMap.get(log.checker_id) ?? null)
+        : null,
+      attendance_status: resolveRosterStatus(log),
       person_kind: "student",
     });
   }
@@ -783,17 +966,282 @@ export async function getSessionAttendanceRoster(
   return roster;
 }
 
+/**
+ * Employee-only roster for staff sessions: active employees matching the
+ * session department scope plus any scanned employee, with Absent
+ * placeholders like the student roster.
+ */
+async function buildStaffRoster(
+  supabase: SupabaseClient,
+  session: Pick<AttendanceSession, "department" | "course" | "year_level">,
+  logs: AttendanceLogRow[]
+): Promise<SessionAttendanceRow[]> {
+  const loggedPersonIds = [
+    ...new Set(
+      logs
+        .filter((log) => !log.student_id && log.person_id)
+        .map((log) => log.person_id as string)
+    ),
+  ];
+  const checkerIds = [
+    ...new Set(
+      logs
+        .map((log) => log.checker_id)
+        .filter((id): id is string => Boolean(id))
+    ),
+  ];
+
+  const [scopedStaff, loggedStaff, checkerMap] = await Promise.all([
+    fetchActiveStaffForScope(supabase, session.department),
+    fetchStaffPeopleByIds(supabase, loggedPersonIds),
+    getCheckerProfileNameMap(supabase, checkerIds),
+  ]);
+
+  const loggedStaffById = new Map(loggedStaff.map((person) => [person.id, person]));
+  return buildStaffRosterFromData(
+    session,
+    logs,
+    scopedStaff,
+    loggedStaffById,
+    checkerMap
+  );
+}
+
+export async function getSessionAttendanceRoster(
+  sessionId: string
+): Promise<SessionAttendanceRow[]> {
+  const supabase = await createClient();
+
+  const [sessionResult, typedLogs] = await Promise.all([
+    supabase
+      .from("attendance_sessions")
+      .select("id, department, course, year_level, created_by, assigned_checker_id")
+      .eq("id", sessionId)
+      .maybeSingle(),
+    fetchRosterLogsForSessions(supabase, [sessionId]),
+  ]);
+
+  const { data: session, error: sessionError } = sessionResult;
+  if (sessionError || !session) return [];
+
+  // Employee sessions show only employees; student sessions only students.
+  // Scans answer the question cheaply; metadata classification is only needed
+  // for sessions with no scans yet (placeholder base selection).
+  const hasStaffLogs = typedLogs.some(
+    (log) => !log.student_id && log.person_id
+  );
+  const hasStudentLogs = typedLogs.some((log) => log.student_id);
+  let staffSession = hasStaffLogs && !hasStudentLogs;
+  if (!staffSession && !hasStudentLogs && !hasStaffLogs) {
+    staffSession = await isStaffAudienceSession(supabase, session);
+  }
+
+  if (staffSession) {
+    return buildStaffRoster(supabase, session, typedLogs);
+  }
+
+  const checkerIds = [
+    ...new Set(
+      typedLogs
+        .map((log) => log.checker_id)
+        .filter((id): id is string => Boolean(id))
+    ),
+  ];
+
+  const [students, checkerMap] = await Promise.all([
+    fetchActiveStudentsForScope(supabase, session),
+    getCheckerProfileNameMap(supabase, checkerIds),
+  ]);
+
+  const inScopeIds = new Set(students.map((student) => student.id));
+  const scannedOutOfScopeIds = [
+    ...new Set(
+      typedLogs
+        .map((log) => log.student_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0 && !inScopeIds.has(id))
+    ),
+  ];
+
+  const extraStudents =
+    scannedOutOfScopeIds.length > 0
+      ? await fetchStudentsByIdsWithoutStatusFilter(supabase, scannedOutOfScopeIds)
+      : [];
+  const extraStudentsById = new Map(extraStudents.map((s) => [s.id, s]));
+
+  return buildStudentRosterFromData(
+    session,
+    typedLogs,
+    students,
+    extraStudentsById,
+    checkerMap
+  );
+}
+
+/**
+ * Load full attendance rosters for multiple sessions in one batched pass.
+ * Reuses a single active-student / active-staff / checker-profile fetch across
+ * all sessions instead of re-querying per session (used by Reports & Exports).
+ */
+export async function getSessionAttendanceRostersBatch(
+  sessionIds: string[]
+): Promise<Map<string, SessionAttendanceRow[]>> {
+  const rosters = new Map<string, SessionAttendanceRow[]>();
+  const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return rosters;
+
+  if (uniqueIds.length === 1) {
+    rosters.set(uniqueIds[0], await getSessionAttendanceRoster(uniqueIds[0]));
+    return rosters;
+  }
+
+  const supabase = await createClient();
+
+  const [sessionMetaChunks, allLogs] = await Promise.all([
+    mapConcurrent(
+      chunkIds(uniqueIds, SESSION_ID_CHUNK_SIZE),
+      QUERY_CONCURRENCY,
+      async (ids) => {
+        const { data } = await supabase
+          .from("attendance_sessions")
+          .select("id, department, course, year_level, created_by, assigned_checker_id")
+          .in("id", ids);
+        return (data ?? []) as SessionRosterMeta[];
+      }
+    ),
+    fetchRosterLogsForSessions(supabase, uniqueIds),
+  ]);
+
+  const sessions = sessionMetaChunks.flat();
+  if (sessions.length === 0) return rosters;
+
+  const logsBySession = new Map<string, AttendanceLogRow[]>();
+  const checkerIds = new Set<string>();
+  for (const log of allLogs) {
+    const sid = log.session_id;
+    if (!sid) continue;
+    const list = logsBySession.get(sid) ?? [];
+    list.push(log);
+    logsBySession.set(sid, list);
+    if (log.checker_id) checkerIds.add(log.checker_id);
+  }
+
+  const emptySessions: SessionRosterMeta[] = [];
+  const staffSessionIds = new Set<string>();
+  const studentSessions: SessionRosterMeta[] = [];
+  const staffSessions: SessionRosterMeta[] = [];
+
+  for (const session of sessions) {
+    const logs = logsBySession.get(session.id) ?? [];
+    const hasStaffLogs = logs.some((log) => !log.student_id && log.person_id);
+    const hasStudentLogs = logs.some((log) => log.student_id);
+    if (hasStaffLogs && !hasStudentLogs) {
+      staffSessionIds.add(session.id);
+    } else if (!hasStaffLogs && !hasStudentLogs) {
+      emptySessions.push(session);
+    }
+  }
+
+  const [metadataStaffIds, checkerMap] = await Promise.all([
+    emptySessions.length > 0
+      ? getStaffAudienceSessionIds(supabase, emptySessions)
+      : Promise.resolve(new Set<string>()),
+    getCheckerProfileNameMap(supabase, [...checkerIds]),
+  ]);
+
+  for (const id of metadataStaffIds) staffSessionIds.add(id);
+
+  for (const session of sessions) {
+    if (staffSessionIds.has(session.id)) staffSessions.push(session);
+    else studentSessions.push(session);
+  }
+
+  const staffLoggedPersonIds = [
+    ...new Set(
+      staffSessions.flatMap((s) =>
+        (logsBySession.get(s.id) ?? [])
+          .filter((log) => !log.student_id && log.person_id)
+          .map((log) => log.person_id as string)
+      )
+    ),
+  ];
+
+  // Fetch student pool once across all student sessions, and staff pool once
+  // across all staff sessions.
+  const studentScopes = uniqueScopes(studentSessions);
+  const fetchStudentPool = async (): Promise<StudentRow[]> => {
+    if (studentSessions.length === 0) return [];
+    if (studentScopes.length === 1 && hasScopeFilter(studentScopes[0])) {
+      return fetchActiveStudentsForScope(supabase, studentScopes[0]);
+    }
+    return fetchAllActiveStudents(supabase);
+  };
+
+  const [allActiveStudents, allActiveStaff, loggedStaff] = await Promise.all([
+    fetchStudentPool(),
+    staffSessions.length > 0
+      ? fetchActiveStaffForScope(supabase, null)
+      : Promise.resolve([] as StaffPersonRow[]),
+    staffLoggedPersonIds.length > 0
+      ? fetchStaffPeopleByIds(supabase, staffLoggedPersonIds)
+      : Promise.resolve([] as StaffPersonRow[]),
+  ]);
+
+  const activeStudentIdSet = new Set(allActiveStudents.map((s) => s.id));
+  const outOfScopeStudentIds = [
+    ...new Set(
+      studentSessions.flatMap((s) =>
+        (logsBySession.get(s.id) ?? [])
+          .map((log) => log.student_id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0 && !activeStudentIdSet.has(id))
+      )
+    ),
+  ];
+
+  const extraStudents =
+    outOfScopeStudentIds.length > 0
+      ? await fetchStudentsByIdsWithoutStatusFilter(supabase, outOfScopeStudentIds)
+      : [];
+  const extraStudentsById = new Map(extraStudents.map((s) => [s.id, s]));
+  const loggedStaffById = new Map(loggedStaff.map((p) => [p.id, p]));
+
+  for (const session of staffSessions) {
+    const logs = logsBySession.get(session.id) ?? [];
+    const scopedStaff = allActiveStaff.filter((person) =>
+      staffMatchesDepartment(person, session.department)
+    );
+    rosters.set(
+      session.id,
+      buildStaffRosterFromData(
+        session,
+        logs,
+        scopedStaff,
+        loggedStaffById,
+        checkerMap
+      )
+    );
+  }
+
+  for (const session of studentSessions) {
+    const logs = logsBySession.get(session.id) ?? [];
+    rosters.set(
+      session.id,
+      buildStudentRosterFromData(
+        session,
+        logs,
+        allActiveStudents,
+        extraStudentsById,
+        checkerMap
+      )
+    );
+  }
+
+  return rosters;
+}
+
 export async function getSessionAttendanceSummary(sessionId: string) {
   const roster = await getSessionAttendanceRoster(sessionId);
   return summarizeAttendanceStatuses(roster);
 }
-
-type SessionCountInput = {
-  id: string;
-  department: string | null;
-  course: string | null;
-  year_level: string | null;
-};
 
 function sessionScopeKey(session: SessionScope): string {
   return [
@@ -841,125 +1289,65 @@ function tallyLogsOnly(logs: AttendanceLogCountRow[]): SessionLogCounts {
 }
 
 /**
- * Batch Present / Late / Late (Excused) / Absent counts for session cards.
- * Employee (staff) sessions are tallied from their employee roster so
- * Present/Absent match the roster view. Student sessions prefer the DB RPC
- * (scoped to latest academic department/course/year_level), fall back to the
- * JS roster tally, then to log-only Present/Late if roster is empty so cards
- * never show 0/0/0 when scans exist.
+ * Fetch student counts for a batch of sessions in JS (used for comma-separated
+ * multi-target scopes, RPC repair, or RPC fallback) with a single shared
+ * student fetch instead of per-session roster loads.
  */
-export async function getScopedSessionCounts(
-  sessions: SessionCountInput[]
-): Promise<SessionLogCountsMap> {
-  const counts: SessionLogCountsMap = new Map();
-  if (!sessions.length) return counts;
+async function fillStudentSessionCountsInJs(
+  supabase: SupabaseClient,
+  sessions: SessionCountInput[],
+  counts: SessionLogCountsMap,
+  preloadedLogsBySession?: Map<string, AttendanceLogCountRow[]>
+): Promise<void> {
+  if (!sessions.length) return;
 
-  const supabase = await createClient();
-  const staffSessionIds = await getStaffAudienceSessionIds(supabase, sessions);
-  const staffSessions = sessions.filter((session) =>
-    staffSessionIds.has(session.id)
-  );
-  const studentSessions = sessions.filter(
-    (session) => !staffSessionIds.has(session.id)
-  );
+  const sessionIds = sessions.map((s) => s.id);
+  const missingLogSessionIds = preloadedLogsBySession
+    ? sessionIds.filter((id) => !preloadedLogsBySession.has(id))
+    : sessionIds;
 
-  const staffCountsFilled =
-    staffSessions.length > 0
-      ? fillStaffSessionCounts(staffSessions, counts)
-      : Promise.resolve();
-  if (studentSessions.length === 0) {
-    await staffCountsFilled;
-    return counts;
-  }
+  const scopes = uniqueScopes(sessions);
+  const useFullStudentFetch =
+    scopes.some((scope) => !hasScopeFilter(scope)) || scopes.length > 1;
 
-  const sessionIds = studentSessions.map((session) => session.id);
-
-  const { data: rpcRows, error: rpcError } = await supabase.rpc(
-    "get_scoped_session_counts",
-    { p_session_ids: sessionIds }
-  );
-
-  if (!rpcError && Array.isArray(rpcRows)) {
-    const rpcCounts = mapRpcCounts(rpcRows as ScopedCountRpcRow[]);
-    for (const session of studentSessions) {
-      counts.set(session.id, rpcCounts.get(session.id) ?? emptyLogCounts());
-    }
-
-    // If RPC returned zeros for sessions that have scans (scope shapes the
-    // SQL does not understand, e.g. comma-separated year levels), recompute
-    // the full tally from the JS roster so cards match the detail view.
-    const zeroScanSessionIds = studentSessions
-      .filter((session) => {
-        const c = counts.get(session.id) ?? emptyLogCounts();
-        return c.present + c.late + c.lateExcused === 0;
-      })
-      .map((session) => session.id);
-
-    if (zeroScanSessionIds.length > 0) {
-      const repairLogs = await fetchLogsForSessionIds(
-        supabase,
-        zeroScanSessionIds
-      );
-      const scannedBySession = new Map<string, boolean>();
-      for (const log of repairLogs) {
-        if (log.device_id !== "__voided__" && (log.scanned_at || log.time_out_at)) {
-          scannedBySession.set(log.session_id, true);
-        }
-      }
-      for (const sessionId of zeroScanSessionIds) {
-        if (!scannedBySession.get(sessionId)) continue;
-        const roster = await getSessionAttendanceRoster(sessionId);
-        if (roster.length > 0) {
-          counts.set(sessionId, summarizeAttendanceStatuses(roster));
-        } else {
-          // Roster empty but scans exist — at least show scan-derived numbers.
-          const fromLogs = tallyLogsOnly(
-            repairLogs.filter((log) => log.session_id === sessionId)
-          );
-          counts.set(sessionId, fromLogs);
-        }
-      }
-    }
-
-    await staffCountsFilled;
-    return counts;
-  }
-
-  // RPC unavailable — previous JS roster path.
-  const scopes = uniqueScopes(studentSessions);
-  const [allLogs, scopeEntries] = await Promise.all([
-    fetchLogsForSessionIds(supabase, sessionIds),
-    Promise.all(
-      scopes.map(async (scope) => ({
-        key: sessionScopeKey(scope),
-        students: await fetchActiveStudentsForScope(supabase, scope),
-      }))
-    ),
+  const [fetchedLogs, studentData] = await Promise.all([
+    missingLogSessionIds.length > 0
+      ? fetchLogsForSessionIds(supabase, missingLogSessionIds)
+      : Promise.resolve([] as AttendanceLogCountRow[]),
+    useFullStudentFetch
+      ? fetchAllActiveStudents(supabase).then((all) => ({
+          kind: "all" as const,
+          all,
+        }))
+      : fetchActiveStudentsForScope(supabase, scopes[0]).then((scoped) => ({
+          kind: "single" as const,
+          scoped,
+        })),
   ]);
 
   const logsBySessionId = new Map<string, AttendanceLogCountRow[]>();
-  for (const log of allLogs) {
+  if (preloadedLogsBySession) {
+    for (const [sid, list] of preloadedLogsBySession) {
+      logsBySessionId.set(sid, list);
+    }
+  }
+  for (const log of fetchedLogs) {
     const list = logsBySessionId.get(log.session_id) ?? [];
     list.push(log);
     logsBySessionId.set(log.session_id, list);
   }
 
-  const studentsByScope = new Map<string, StudentRow[]>();
-  for (const entry of scopeEntries) {
-    studentsByScope.set(entry.key, entry.students);
-  }
+  const studentPool =
+    studentData.kind === "all" ? studentData.all : studentData.scoped;
 
-  for (const session of studentSessions) {
-    const students = studentsByScope.get(sessionScopeKey(session)) ?? [];
+  for (const session of sessions) {
     const sessionLogs = logsBySessionId.get(session.id) ?? [];
-    const logByStudent = new Map(
-      sessionLogs
-        .filter((log): log is AttendanceLogCountRow & { student_id: string } =>
-          Boolean(log.student_id)
-        )
-        .map((log) => [log.student_id, log])
-    );
-    const scoped = tallyScopedCounts(students, session, logByStudent);
+    const logByStudent = new Map<string, AttendanceLogCountRow>();
+    for (const log of sessionLogs) {
+      if (log.student_id) logByStudent.set(log.student_id, log);
+    }
+
+    const scoped = tallyScopedStudentCounts(studentPool, session, logByStudent);
     const scannedScoped = scoped.present + scoped.late + scoped.lateExcused;
     const fromLogs = tallyLogsOnly(sessionLogs);
     const scannedLogs = fromLogs.present + fromLogs.late + fromLogs.lateExcused;
@@ -970,23 +1358,179 @@ export async function getScopedSessionCounts(
       counts.set(session.id, scoped);
     }
   }
-
-  await staffCountsFilled;
-  return counts;
 }
 
 /**
- * Employee sessions count straight from their roster so Present/Late/Absent
- * match what admins see in the attendance view.
+ * Batch staff counts in 2 parallel queries (active staff + batched logs)
+ * instead of running getSessionAttendanceRoster sequentially per session.
  */
 async function fillStaffSessionCounts(
+  supabase: SupabaseClient,
   sessions: SessionCountInput[],
-  counts: SessionLogCountsMap
+  counts: SessionLogCountsMap,
+  preloadedLogsBySession?: Map<string, AttendanceLogCountRow[]>,
+  preloadedStaff?: StaffPersonRow[]
 ): Promise<void> {
-  for (const session of sessions) {
-    const roster = await getSessionAttendanceRoster(session.id);
-    counts.set(session.id, summarizeAttendanceStatuses(roster));
+  if (!sessions.length) return;
+
+  const missingLogIds = preloadedLogsBySession
+    ? sessions.map((s) => s.id).filter((id) => !preloadedLogsBySession.has(id))
+    : sessions.map((s) => s.id);
+
+  const [allActiveStaff, fetchedLogs] = await Promise.all([
+    preloadedStaff
+      ? Promise.resolve(preloadedStaff)
+      : fetchActiveStaffForScope(supabase, null),
+    missingLogIds.length > 0
+      ? fetchLogsForSessionIds(supabase, missingLogIds)
+      : Promise.resolve([] as AttendanceLogCountRow[]),
+  ]);
+
+  const logsBySession = new Map<string, AttendanceLogCountRow[]>();
+  if (preloadedLogsBySession) {
+    for (const [sid, list] of preloadedLogsBySession) {
+      logsBySession.set(sid, list);
+    }
   }
+  for (const log of fetchedLogs) {
+    const list = logsBySession.get(log.session_id) ?? [];
+    list.push(log);
+    logsBySession.set(log.session_id, list);
+  }
+
+  for (const session of sessions) {
+    const sessionLogs = logsBySession.get(session.id) ?? [];
+    counts.set(
+      session.id,
+      tallyStaffSessionCountsFromData(
+        allActiveStaff,
+        session.department,
+        sessionLogs
+      )
+    );
+  }
+}
+
+/**
+ * Batch Present / Late / Late (Excused) / Absent counts for session cards.
+ * - Metadata staff sessions (staff org unit or employee-only checker) are
+ *   tallied in one batched staff query.
+ * - Comma-separated student scopes (which the SQL equality RPC cannot match)
+ *   are tallied in parallel in one batched JS pass.
+ * - All remaining student sessions use the DB RPC `get_scoped_session_counts`.
+ * - Any remaining RPC session returning 0 scans is checked once in batch for
+ *   employee-only scans (e.g. a "both" checker scanning employees) or
+ *   unmatched student logs.
+ */
+export async function getScopedSessionCounts(
+  sessions: SessionCountInput[],
+  options?: { usersById?: Map<string, SessionUserMeta> }
+): Promise<SessionLogCountsMap> {
+  const counts: SessionLogCountsMap = new Map();
+  if (!sessions.length) return counts;
+
+  const supabase = await createClient();
+  const staffSessionIds = await getStaffAudienceSessionIds(
+    supabase,
+    sessions,
+    options?.usersById
+  );
+
+  const staffSessions: SessionCountInput[] = [];
+  const multiScopeStudentSessions: SessionCountInput[] = [];
+  const rpcStudentSessions: SessionCountInput[] = [];
+
+  for (const session of sessions) {
+    if (staffSessionIds.has(session.id)) {
+      staffSessions.push(session);
+    } else if (hasMultiValueScope(session)) {
+      multiScopeStudentSessions.push(session);
+    } else {
+      rpcStudentSessions.push(session);
+    }
+  }
+
+  const rpcSessionIds = rpcStudentSessions.map((session) => session.id);
+
+  // Run staff counts, multi-scope student counts, and RPC student counts in parallel!
+  const [, , rpcResult] = await Promise.all([
+    fillStaffSessionCounts(supabase, staffSessions, counts),
+    fillStudentSessionCountsInJs(supabase, multiScopeStudentSessions, counts),
+    rpcSessionIds.length > 0
+      ? supabase.rpc("get_scoped_session_counts", {
+          p_session_ids: rpcSessionIds,
+        })
+      : Promise.resolve({ data: [] as ScopedCountRpcRow[], error: null }),
+  ]);
+
+  if (rpcSessionIds.length === 0) {
+    return counts;
+  }
+
+  if (!rpcResult.error && Array.isArray(rpcResult.data)) {
+    const rpcCounts = mapRpcCounts(rpcResult.data as ScopedCountRpcRow[]);
+    for (const session of rpcStudentSessions) {
+      counts.set(session.id, rpcCounts.get(session.id) ?? emptyLogCounts());
+    }
+
+    // Check only sessions where RPC reported 0 scans in case a "both"-audience
+    // checker ran an employee-only session or a scope mismatch occurred.
+    const zeroScanSessions = rpcStudentSessions.filter((session) => {
+      const c = counts.get(session.id) ?? emptyLogCounts();
+      return c.present + c.late + c.lateExcused === 0;
+    });
+
+    if (zeroScanSessions.length > 0) {
+      const repairLogs = await fetchLogsForSessionIds(
+        supabase,
+        zeroScanSessions.map((s) => s.id)
+      );
+      const logsBySession = new Map<string, AttendanceLogCountRow[]>();
+      for (const log of repairLogs) {
+        const list = logsBySession.get(log.session_id) ?? [];
+        list.push(log);
+        logsBySession.set(log.session_id, list);
+      }
+
+      const staffRepairSessions: SessionCountInput[] = [];
+      const studentRepairSessions: SessionCountInput[] = [];
+
+      for (const session of zeroScanSessions) {
+        const sessionLogs = logsBySession.get(session.id) ?? [];
+        const hasValidScan = sessionLogs.some(
+          (log) => log.device_id !== "__voided__" && (log.scanned_at || log.time_out_at)
+        );
+        if (!hasValidScan) continue;
+
+        const hasStaffLogs = sessionLogs.some(
+          (log) => !log.student_id && log.person_id
+        );
+        const hasStudentLogs = sessionLogs.some((log) => log.student_id);
+
+        if (hasStaffLogs && !hasStudentLogs) {
+          staffRepairSessions.push(session);
+        } else {
+          studentRepairSessions.push(session);
+        }
+      }
+
+      await Promise.all([
+        fillStaffSessionCounts(supabase, staffRepairSessions, counts, logsBySession),
+        fillStudentSessionCountsInJs(
+          supabase,
+          studentRepairSessions,
+          counts,
+          logsBySession
+        ),
+      ]);
+    }
+
+    return counts;
+  }
+
+  // RPC unavailable — batched JS fallback.
+  await fillStudentSessionCountsInJs(supabase, rpcStudentSessions, counts);
+  return counts;
 }
 
 function uniqueScopes(sessions: SessionCountInput[]): SessionScope[] {

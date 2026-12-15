@@ -1,6 +1,6 @@
 import { matchesAttendanceStatusFilter } from "@/lib/attendance";
 import { AttendanceReportRow, PenaltySessionContext } from "@/lib/attendeaseTypes";
-import { getSessionAttendanceRoster } from "@/lib/data/session-attendance";
+import { getSessionAttendanceRostersBatch } from "@/lib/data/session-attendance";
 import { penaltyContextFromSession } from "@/lib/penalties";
 import {
   buildPaginatedResult,
@@ -98,8 +98,10 @@ async function getSessionsForReports(
     query = query.eq("id", params.sessionId);
   }
 
-  if (params.department && params.department !== "all") {
-    query = query.eq("department", params.department);
+  if (params.department && params.department !== "all" && params.department !== "by_department") {
+    query = query.or(
+      `department.eq.${params.department},department.is.null,department.eq.all,department.eq.ALL,department.eq.SSG,department.eq.SASO`
+    );
   }
 
   const { data, error } = await query;
@@ -129,10 +131,14 @@ async function getSessionsForReports(
 async function buildAttendanceReportRows(
   sessions: ReportSessionOption[]
 ): Promise<AttendanceReportRow[]> {
+  if (sessions.length === 0) return [];
+  const rostersBySession = await getSessionAttendanceRostersBatch(
+    sessions.map((session) => session.id)
+  );
   const records: AttendanceReportRow[] = [];
 
   for (const session of sessions) {
-    const roster = await getSessionAttendanceRoster(session.id);
+    const roster = rostersBySession.get(session.id) ?? [];
     for (const row of roster) {
       records.push({
         id: `${session.id}-${row.student_id}`,
@@ -162,7 +168,7 @@ function applyReportFilters(
 ): AttendanceReportRow[] {
   let list = records;
 
-  if (params.department && params.department !== "all") {
+  if (params.department && params.department !== "all" && params.department !== "by_department") {
     list = list.filter((record) => record.department === params.department);
   }
 

@@ -629,13 +629,15 @@ export function SessionsGrid({
   async function handleExportMain({
     mode,
     summaryColumns,
+    department,
   }: ExportModeSelection): Promise<boolean> {
     if (!exportMain) return false;
     setError(null);
     const result = await exportMainSessionAttendanceFile(
       exportMain.id,
       mode,
-      summaryColumns
+      summaryColumns,
+      department
     );
     if (!result.success) {
       setError(result.error);
@@ -951,6 +953,7 @@ export function SessionsGrid({
         onClose={() => !isPending && setExportMain(null)}
         onExport={handleExportMain}
         disabled={exportSubCount === 0}
+        scopedDepartment={scopedDepartment}
         title={
           exportMain
             ? `Export ${exportMain.name}`
@@ -1125,6 +1128,7 @@ export function SessionsGrid({
             sessionTitle={viewSession.title}
             sessionDate={viewSession.date}
             mainSessionName={viewSession.main_session_name}
+            scopedDepartment={scopedDepartment}
             sessionPenalties={{
               status: viewSession.status,
               date: viewSession.date,

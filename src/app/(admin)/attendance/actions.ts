@@ -1,17 +1,21 @@
-﻿"use server";
+"use server";
 
 import { revalidatePath } from "next/cache";
 import { writeAuditLog } from "@/lib/admin/audit";
 import { getPortalProfile } from "@/lib/auth";
 import { can, scopedDepartment } from "@/lib/permissions";
-import { getSessionAttendanceRoster } from "@/lib/data/session-attendance";
-import { getSessions } from "@/lib/data/sessions";
+import {
+  getSessionAttendanceRoster,
+  getSessionAttendanceRostersBatch,
+} from "@/lib/data/session-attendance";
+import { getSessionsList } from "@/lib/data/sessions";
 import { matchesAttendanceStatusFilter } from "@/lib/attendance";
 import {
   buildAttendanceExportFilename,
   buildDetailedSheetRows,
   buildSessionRosterSheetRows,
   buildSummarySheetRows,
+  buildWorkbookSheets,
   normalizeSummaryStatusColumns,
   sessionRowsToReportRows,
   type AttendanceExportMode,
@@ -44,7 +48,7 @@ export async function listRecentSessions(
     return [];
   }
 
-  const sessions = await getSessions(limit);
+  const sessions = await getSessionsList(limit);
   const scope = scopedDepartment(profile);
   if (!scope) return sessions;
   return sessions.filter((session) => session.department === scope);
@@ -209,7 +213,8 @@ export async function exportSessionAttendanceFile(
   sessionId: string,
   statusFilter: string = "all",
   exportMode: AttendanceExportMode = "detailed",
-  summaryColumns?: SummaryStatusColumn[]
+  summaryColumns?: SummaryStatusColumn[],
+  departmentFilter?: string
 ): Promise<AttendanceExportResult> {
   const profile = await getPortalProfile();
   if (!profile || !can(profile, "attendance.export")) {
@@ -241,12 +246,14 @@ export async function exportSessionAttendanceFile(
   }
 
   const scope = scopedDepartment(profile);
-  if (scope && session.department !== scope) {
+  if (scope && session.department && session.department !== scope && session.department !== "all") {
     return {
       success: false,
       error: "You can only export attendance for your department.",
     };
   }
+
+  const effectiveDept = scope ?? (departmentFilter?.trim() || "all");
 
   const rows = await getSessionAttendanceRoster(sessionId);
   const filteredRows =
@@ -298,31 +305,34 @@ export async function exportSessionAttendanceFile(
     action: "attendance.export",
     targetType: "attendance_session",
     targetId: sessionId,
-    department: session.department,
+    department: session.department ?? (effectiveDept !== "all" && effectiveDept !== "by_department" ? effectiveDept : null),
     metadata: {
       count: reportRows.length,
       statusFilter,
+      departmentFilter: effectiveDept,
       exportMode: mode,
       summaryColumns: mode === "summary" ? columns : undefined,
     },
   });
 
-  const csv =
-    mode === "summary"
-      ? buildSummarySheetRows(reportRows, {
-          includeTotalSessions: false,
-          summaryColumns: columns,
-        })
-      : buildDetailedSheetRows(reportRows);
+  const sheets = buildWorkbookSheets(reportRows, {
+    exportMode: mode,
+    summaryColumns: columns,
+    departmentFilter: effectiveDept,
+    defaultSheetName: "Attendance",
+    includeTotalSessions: false,
+    sessionPenalties,
+  });
 
   return {
     success: true,
-    file: buildXlsxBase64([{ name: "Attendance", rows: csv }]),
+    file: buildXlsxBase64(sheets),
     filename: buildAttendanceExportFilename({
       mainSessionName,
       sessionTitle: session.title,
       date: session.date,
       statusFilter,
+      department: effectiveDept,
       exportMode: mode,
     }),
   };
@@ -331,7 +341,8 @@ export async function exportSessionAttendanceFile(
 export async function exportMainSessionAttendanceFile(
   mainSessionId: string,
   exportMode: AttendanceExportMode = "detailed",
-  summaryColumns?: SummaryStatusColumn[]
+  summaryColumns?: SummaryStatusColumn[],
+  departmentFilter?: string
 ): Promise<AttendanceExportResult> {
   const profile = await getPortalProfile();
   if (!profile || !can(profile, "attendance.export")) {
@@ -361,12 +372,14 @@ export async function exportMainSessionAttendanceFile(
   }
 
   const scope = scopedDepartment(profile);
-  if (scope && main.department !== scope) {
+  if (scope && main.department && main.department !== scope && main.department !== "all") {
     return {
       success: false,
       error: "You can only export attendance for your department.",
     };
   }
+
+  const effectiveDept = scope ?? (departmentFilter?.trim() || "all");
 
   const { data: subSessions, error: subError } = await supabase
     .from("attendance_sessions")
@@ -392,9 +405,15 @@ export async function exportMainSessionAttendanceFile(
     };
   }
 
+  const eligibleSubSessions = subSessions.filter(
+    (session) =>
+      !(scope && session.department && session.department !== scope && session.department !== "all")
+  );
+  const rostersBySession = await getSessionAttendanceRostersBatch(
+    eligibleSubSessions.map((session) => session.id)
+  );
   const reportRows: AttendanceReportRow[] = [];
-  for (const session of subSessions) {
-    if (scope && session.department !== scope) continue;
+  for (const session of eligibleSubSessions) {
     const sessionPenalties = penaltyContextFromSession({
       status: session.status,
       date: session.date,
@@ -408,7 +427,7 @@ export async function exportMainSessionAttendanceFile(
       penalty_absent_php: session.penalty_absent_php,
       penalty_incomplete_php: session.penalty_incomplete_php,
     });
-    const roster = await getSessionAttendanceRoster(session.id);
+    const roster = rostersBySession.get(session.id) ?? [];
     for (const row of roster) {
       reportRows.push({
         id: `${session.id}-${row.student_id}`,
@@ -441,32 +460,34 @@ export async function exportMainSessionAttendanceFile(
     action: "attendance.export",
     targetType: "main_session",
     targetId: mainSessionId,
-    department: main.department,
+    department: main.department ?? (effectiveDept !== "all" && effectiveDept !== "by_department" ? effectiveDept : null),
     metadata: {
       count: reportRows.length,
       subSessionCount: subSessions.length,
+      departmentFilter: effectiveDept,
       exportMode: mode,
       summaryColumns: mode === "summary" ? columns : undefined,
     },
   });
 
   const includeTotalSessions = subSessions.length > 1;
-  const sheetRows =
-    mode === "summary"
-      ? buildSummarySheetRows(reportRows, {
-          includeTotalSessions,
-          summaryColumns: columns,
-        })
-      : buildDetailedSheetRows(reportRows);
+  const sheets = buildWorkbookSheets(reportRows, {
+    exportMode: mode,
+    summaryColumns: columns,
+    departmentFilter: effectiveDept,
+    defaultSheetName: "Attendance",
+    includeTotalSessions,
+  });
 
   return {
     success: true,
-    file: buildXlsxBase64([{ name: "Attendance", rows: sheetRows }]),
+    file: buildXlsxBase64(sheets),
     filename: buildAttendanceExportFilename({
       mainSessionName: main.name,
       sessionTitle: "all-sub-sessions",
       date: dateLabel,
       statusFilter: "all",
+      department: effectiveDept,
       exportMode: mode,
     }),
   };
@@ -481,6 +502,7 @@ export type SessionRosterExportInput = {
   exportMode?: AttendanceExportMode;
   summaryColumns?: SummaryStatusColumn[];
   sessionPenalties?: PenaltySessionContext | null;
+  departmentFilter?: string | null;
 };
 
 /**
@@ -513,46 +535,42 @@ export async function exportSessionRosterWorkbook(
     ? penaltyContextFromSession(input.sessionPenalties)
     : null;
 
-  let filename: string;
-  let sheetName: string;
-  let sheetRows: (string | number)[][];
+  const scope = scopedDepartment(profile);
+  const effectiveDept = scope ?? (input.departmentFilter?.trim() || "all");
 
-  if (mode === "summary") {
-    const reportRows = sessionRowsToReportRows(
-      rows,
-      sessionTitle,
-      input.date ?? "",
-      sessionPenalties
-    );
-    filename = buildAttendanceExportFilename({
-      mainSessionName: input.mainSessionName,
-      sessionTitle,
-      date: input.date ?? "",
-      statusFilter: input.statusFilter,
-      exportMode: "summary",
-    });
-    sheetName = "Summary";
-    sheetRows = buildSummarySheetRows(reportRows, {
-      includeTotalSessions: false,
-      summaryColumns: columns,
-    });
-  } else {
-    filename = buildAttendanceExportFilename({
-      mainSessionName: input.mainSessionName,
-      sessionTitle,
-      date: input.date ?? "",
-      statusFilter: input.statusFilter,
-      exportMode: "detailed",
-    });
-    sheetName = "Attendance";
-    sheetRows = buildSessionRosterSheetRows(rows, sessionPenalties);
-  }
+  const reportRows = sessionRowsToReportRows(
+    rows,
+    sessionTitle,
+    input.date ?? "",
+    sessionPenalties
+  );
+
+  const sheets = buildWorkbookSheets(reportRows, {
+    exportMode: mode,
+    summaryColumns: columns,
+    departmentFilter: effectiveDept,
+    defaultSheetName: mode === "summary" ? "Summary" : "Attendance",
+    includeTotalSessions: false,
+    isSingleSessionRoster: true,
+    sessionPenalties,
+  });
+
+  const filename = buildAttendanceExportFilename({
+    mainSessionName: input.mainSessionName,
+    sessionTitle,
+    date: input.date ?? "",
+    statusFilter: input.statusFilter,
+    department: effectiveDept,
+    exportMode: mode,
+  });
 
   await writeAuditLog(profile, {
     action: "attendance.export",
     targetType: "attendance_session_roster",
+    department: effectiveDept !== "all" && effectiveDept !== "by_department" ? effectiveDept : null,
     metadata: {
       count: rows.length,
+      departmentFilter: effectiveDept,
       exportMode: mode,
       summaryColumns: mode === "summary" ? columns : undefined,
     },
@@ -560,7 +578,7 @@ export async function exportSessionRosterWorkbook(
 
   return {
     success: true,
-    file: buildXlsxBase64([{ name: sheetName, rows: sheetRows }]),
+    file: buildXlsxBase64(sheets),
     filename,
   };
 }

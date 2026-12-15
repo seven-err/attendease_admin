@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { getPortalProfile } from "@/lib/auth";
-import { can } from "@/lib/permissions";
+import { can, scopedDepartment } from "@/lib/permissions";
 import { listRecentSessions } from "./actions";
 import { AttendanceManager } from "./AttendanceManager";
 
@@ -18,6 +18,7 @@ export default async function AttendancePage() {
       canEdit={can(profile, "attendance.edit")}
       canVoid={can(profile, "attendance.void")}
       canExport={can(profile, "attendance.export")}
+      scopedDepartment={scopedDepartment(profile)}
     />
   );
 }

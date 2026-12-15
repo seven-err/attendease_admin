@@ -1,4 +1,4 @@
-﻿import {
+import {
   AttendanceReportRow,
   PenaltySessionContext,
   SessionAttendanceRow,
@@ -63,15 +63,16 @@ export type AttendanceExportFilenameInput = {
   mainSessionName?: string | null;
   sessionTitle: string;
   date: string;
-  /** Selected attendance status filter; "all" or omitted â†’ status(All). */
+  department?: string | null;
+  /** Selected attendance status filter; "all" or omitted → status(All). */
   statusFilter?: string | null;
-  /** detailed | summary â€” included in filename when provided. */
+  /** detailed | summary — included in filename when provided. */
   exportMode?: AttendanceExportMode | null;
 };
 
 /**
  * Example: ASEAN & NOVELTY Practice(9th Day Practice)-2026-08-13-status(Present).xlsx
- * Summary: ASEAN Practice-2026-08-13-summary-status(All).xlsx
+ * Summary: ASEAN Practice-2026-08-13-dept(CCS)-summary-status(All).xlsx
  */
 export function buildAttendanceExportFilename(
   input: AttendanceExportFilenameInput
@@ -91,6 +92,13 @@ export function buildAttendanceExportFilename(
         ? "detailed"
         : "";
 
+  const deptPart =
+    input.department === "by_department"
+      ? "by-dept"
+      : input.department && input.department !== "all"
+        ? `dept(${sanitizeFilenamePart(input.department)})`
+        : "";
+
   const mainName = input.mainSessionName
     ? sanitizeFilenamePart(input.mainSessionName)
     : "";
@@ -99,8 +107,12 @@ export function buildAttendanceExportFilename(
     ? `${mainName}(${sessionName})-${datePart}`
     : `${sessionName}-${datePart}`;
 
-  const withMode = modePart ? `${base}-${modePart}` : base;
-  return `${withMode}-${statusPart}.xlsx`;
+  const parts = [base];
+  if (deptPart) parts.push(deptPart);
+  if (modePart) parts.push(modePart);
+  parts.push(statusPart);
+
+  return `${parts.join("-")}.xlsx`;
 }
 
 export function downloadXlsx(filename: string, base64: string): void {
@@ -509,3 +521,127 @@ export function sessionRowsToReportRows(
     session_penalties: sessionPenalties ?? undefined,
   }));
 }
+
+/** Single-session detail sheet directly from AttendanceReportRow[] (no Date/Session columns). */
+export function buildReportRosterSheetRows(
+  records: AttendanceReportRow[],
+  sessionPenalties?: PenaltySessionContext | null
+): (string | number)[][] {
+  const ordered = [...records].sort(compareByYearLevel);
+  const sheetRows: (string | number)[][] = [[...ROSTER_HEADERS]];
+
+  for (const row of ordered) {
+    const penalty = assessRecordPenalty(row);
+    sheetRows.push([
+      row.student_number,
+      row.student_name,
+      row.department ?? "",
+      row.year_level ?? "",
+      exportTimeInCell(row.time_in, row.time_out),
+      exportTimeOutCell(row.time_in, row.time_out),
+      row.scan_by ?? "",
+      row.attendance_status,
+      exportPenaltyCell(penalty),
+    ]);
+  }
+
+  const total = sumFinalizedPenalties(
+    ordered.map((row) => assessRecordPenalty(row))
+  );
+  if (ordered.length > 0) {
+    sheetRows.push([
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      PENALTY_TOTAL_LABEL,
+      total.toFixed(2),
+    ]);
+  }
+
+  return sheetRows;
+}
+
+export type WorkbookSheetsOptions = {
+  exportMode: AttendanceExportMode;
+  summaryColumns?: SummaryStatusColumn[];
+  departmentFilter?: string | null;
+  includeTotalSessions?: boolean;
+  defaultSheetName?: string;
+  isSingleSessionRoster?: boolean;
+  sessionPenalties?: PenaltySessionContext | null;
+};
+
+/**
+ * Builds XLSX sheets supporting:
+ * - Specific department filter (e.g. "CCS") -> single sheet with filtered records
+ * - "by_department" -> multi-sheet workbook (All Departments + one sheet per department)
+ * - "all" / omitted -> single sheet with all records
+ */
+export function buildWorkbookSheets(
+  records: AttendanceReportRow[],
+  options: WorkbookSheetsOptions
+): { name: string; rows: (string | number)[][] }[] {
+  const mode = options.exportMode;
+  const columns = normalizeSummaryStatusColumns(options.summaryColumns);
+  const dept = options.departmentFilter;
+  const defaultSheetName = options.defaultSheetName ?? "Attendance";
+
+  function renderRows(recs: AttendanceReportRow[]): (string | number)[][] {
+    if (mode === "summary") {
+      return buildSummarySheetRows(recs, {
+        includeTotalSessions: options.includeTotalSessions,
+        summaryColumns: columns,
+      });
+    }
+    if (options.isSingleSessionRoster) {
+      return buildReportRosterSheetRows(recs, options.sessionPenalties);
+    }
+    return buildDetailedSheetRows(recs);
+  }
+
+  if (dept === "by_department") {
+    const sheets: { name: string; rows: (string | number)[][] }[] = [];
+
+    // 1. Overall combined sheet
+    sheets.push({
+      name: "All Departments",
+      rows: renderRows(records),
+    });
+
+    // 2. Individual department sheets
+    const byDept = new Map<string, AttendanceReportRow[]>();
+    for (const record of records) {
+      const d = record.department?.trim() || "Unassigned";
+      let list = byDept.get(d);
+      if (!list) {
+        list = [];
+        byDept.set(d, list);
+      }
+      list.push(record);
+    }
+
+    const sortedDepts = Array.from(byDept.keys()).sort();
+    for (const d of sortedDepts) {
+      const deptRecords = byDept.get(d) ?? [];
+      sheets.push({
+        name: d,
+        rows: renderRows(deptRecords),
+      });
+    }
+
+    return sheets;
+  }
+
+  const filtered =
+    dept && dept !== "all"
+      ? records.filter((r) => r.department === dept)
+      : records;
+
+  const sheetName = dept && dept !== "all" ? dept : defaultSheetName;
+  return [{ name: sheetName, rows: renderRows(filtered) }];
+}
+

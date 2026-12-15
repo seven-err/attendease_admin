@@ -1,17 +1,19 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 import { login } from "@/app/login/actions";
 import { ArrowRight, Eye, EyeOff, GraduationCap, Lock, Mail } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { safeReturnPath } from "@/lib/auth-return-path";
 
-function safeReturnPath(next: string | null): string {
-  if (!next || !next.startsWith("/") || next.startsWith("//")) {
-    return "/dashboard";
-  }
-  return next;
+function LoginError({ error }: { error: string | null }) {
+  const params = useSearchParams();
+  const message = error ?? (params.get("error") === "portal_access_denied"
+    ? "Access denied. Admin credentials required."
+    : null);
+  return message ? <p className="alert alert-error" role="alert">{message}</p> : null;
 }
 
 export default function LoginPage() {
@@ -22,30 +24,29 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("error") === "portal_access_denied") {
-      setError("Access denied. Admin credentials required.");
-    }
-  }, []);
-
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setError(null);
+    setError("");
     setLoading(true);
 
     const formData = new FormData(e.currentTarget);
-    const result = await login(formData);
+    try {
+      const result = await login(formData);
 
-    if (!result.success) {
-      setError(result.error);
+      if (!result.success) {
+        setError(result.error);
+        setLoading(false);
+        return;
+      }
+
+      const next = new URLSearchParams(window.location.search).get("next");
+      // The action has already set the cookies. Refreshing /login here races
+      // its auth redirect against navigation to the destination.
+      router.replace(safeReturnPath(next));
+    } catch {
+      setError("Unable to sign in. Check your connection and try again.");
       setLoading(false);
-      return;
     }
-
-    const next = new URLSearchParams(window.location.search).get("next");
-    router.push(safeReturnPath(next));
-    router.refresh();
   }
 
   return (
@@ -73,11 +74,9 @@ export default function LoginPage() {
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          {error && (
-            <p className="alert alert-error" role="alert">
-              {error}
-            </p>
-          )}
+          <Suspense fallback={null}>
+            <LoginError error={error} />
+          </Suspense>
 
           <div>
             <label htmlFor="email" className="label-field">

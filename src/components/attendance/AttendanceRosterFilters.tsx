@@ -7,7 +7,7 @@ import {
   NO_TIME_OUT_FILTER,
 } from "@/lib/attendance";
 import { ATTENDANCE_STATUSES, SessionAttendanceRow } from "@/lib/attendeaseTypes";
-import { YEAR_LEVELS } from "@/lib/constants";
+import { DEPARTMENTS, YEAR_LEVELS } from "@/lib/constants";
 import { displayAttendanceStatusLabel } from "@/lib/format";
 import { Search } from "lucide-react";
 
@@ -16,9 +16,13 @@ type AttendanceRosterFiltersProps = {
   onSearchChange: (value: string) => void;
   yearFilter: string;
   onYearFilterChange: (value: string) => void;
+  departmentFilter?: string;
+  onDepartmentFilterChange?: (value: string) => void;
+  showDepartmentFilter?: boolean;
   statusFilter?: string;
   onStatusFilterChange?: (value: string) => void;
   showStatusFilter?: boolean;
+  departments?: readonly string[];
 };
 
 export function AttendanceRosterFilters({
@@ -26,12 +30,16 @@ export function AttendanceRosterFilters({
   onSearchChange,
   yearFilter,
   onYearFilterChange,
+  departmentFilter = "all",
+  onDepartmentFilterChange,
+  showDepartmentFilter = false,
   statusFilter = "all",
   onStatusFilterChange,
   showStatusFilter = false,
+  departments = DEPARTMENTS,
 }: AttendanceRosterFiltersProps) {
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_auto_auto]">
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_auto_auto_auto]">
       <div className="relative min-w-0">
         <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-text-muted" />
         <input
@@ -42,6 +50,20 @@ export function AttendanceRosterFilters({
           className="h-10 w-full rounded border border-border pl-10 pr-3 text-sm outline-none"
         />
       </div>
+      {showDepartmentFilter && onDepartmentFilterChange && (
+        <select
+          value={departmentFilter}
+          onChange={(e) => onDepartmentFilterChange(e.target.value)}
+          className="h-10 w-full min-w-0 rounded border border-border px-3 text-sm sm:min-w-[150px]"
+        >
+          <option value="all">All departments</option>
+          {departments.map((dept) => (
+            <option key={dept} value={dept}>
+              {dept}
+            </option>
+          ))}
+        </select>
+      )}
       <select
         value={yearFilter}
         onChange={(e) => onYearFilterChange(e.target.value)}
@@ -79,9 +101,14 @@ export function filterAttendanceRows(
   rows: SessionAttendanceRow[],
   search: string,
   yearFilter: string,
-  statusFilter = "all"
+  statusFilter = "all",
+  departmentFilter = "all"
 ): SessionAttendanceRow[] {
   let list = rows;
+
+  if (departmentFilter && departmentFilter !== "all" && departmentFilter !== "by_department") {
+    list = list.filter((row) => row.department === departmentFilter);
+  }
 
   if (yearFilter !== "all") {
     list = list.filter((row) => row.year_level === yearFilter);
@@ -105,20 +132,24 @@ export function filterAttendanceRows(
   return list;
 }
 
-export function useAttendanceRosterFilters(rows: SessionAttendanceRow[]) {
+export function useAttendanceRosterFilters(
+  rows: SessionAttendanceRow[],
+  initialDepartment = "all"
+) {
   const [search, setSearch] = useState("");
   const [yearFilter, setYearFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [departmentFilter, setDepartmentFilter] = useState(initialDepartment);
 
   // Counts ignore status so Present/Late/etc. stay intact while filtering.
   const summaryRows = useMemo(
-    () => filterAttendanceRows(rows, search, yearFilter, "all"),
-    [rows, search, yearFilter]
+    () => filterAttendanceRows(rows, search, yearFilter, "all", departmentFilter),
+    [rows, search, yearFilter, departmentFilter]
   );
 
   const filteredRows = useMemo(
-    () => filterAttendanceRows(rows, search, yearFilter, statusFilter),
-    [rows, search, yearFilter, statusFilter]
+    () => filterAttendanceRows(rows, search, yearFilter, statusFilter, departmentFilter),
+    [rows, search, yearFilter, statusFilter, departmentFilter]
   );
 
   return {
@@ -128,6 +159,8 @@ export function useAttendanceRosterFilters(rows: SessionAttendanceRow[]) {
     setYearFilter,
     statusFilter,
     setStatusFilter,
+    departmentFilter,
+    setDepartmentFilter,
     summaryRows,
     filteredRows,
   };
